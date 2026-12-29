@@ -1,5 +1,6 @@
-# pc-remote-mcp 配置示例
-# 复制为 config.toml（或通过环境变量 / CLI 参数覆盖）
+# pc-remote-mcp configuration example / 配置示例
+# Copy to config.toml (select via PC_REMOTE_CONFIG env var, or override individual fields via CLI flags)
+# 复制为 config.toml（可通过 PC_REMOTE_CONFIG 指定路径，或用 CLI 参数覆盖单项配置）
 
 listen_host = "127.0.0.1"
 listen_port = 18731
@@ -9,19 +10,15 @@ listen_port = 18731
 # 或 Cloudflare Tunnel: "https://mcp.yourdomain.com"
 public_url = "https://example.ts.net"
 
-# 状态目录（保存 OAuth 令牌摘要、任务账本、审计日志、Chrome 桥接凭证）
-# 安全规则：必须位于所有共享工作区目录之外！
-state_dir = "D:/gemini-mcp-remote/state"
+# State directory (OAuth token digests, job ledger, audit log, bridge credentials)
+# Security rule: must not overlap with any workspace directory (relative paths resolve against config.toml)
+# 状态目录（保存 OAuth 令牌摘要、任务账本、审计日志、桥接凭证；不得与任何工作区重叠）
+state_dir = "state"
 
-# 默认权限等级：read | write | project | full
-# 建议首次调试先用 read，确认链路和边界无误后再按需提升
-access_level = "full"
-
-# 允许 AI 访问的工作区（可配置多个）
-[[workspaces]]
-name = "demo"
-path = "D:/gemini-mcp-remote/demo-workspace"
-host = "local"
+# Access level: read | write | project | full
+# Start with "read" to verify connectivity and boundaries, then raise as needed
+# 默认权限等级：read | write | project | full（默认从 read 开始，确认链路无误后按需提升）
+access_level = "read"
 
 # 敏感文件读写拦截规则（匹配文件名或相对路径片段，大小写不敏感）
 denied_globs = [
@@ -54,9 +51,17 @@ max_file_results = 200
 max_search_matches = 200
 job_retention_count = 200
 
-# 后台桌面操作安全选项
+# Background desktop safety option / 后台桌面操作安全选项
 desktop_overlay_enabled = true
-desktop_allow_screen_fallback = false
 
-# 扩展插件目录（可选，放入自定义 *.py 并实现 register_tools(registry, ctx)）
-plugins_dir = "D:/gemini-mcp-remote/plugins"
+# Optional plugins directory (drop *.py implementing register_tools(registry, ctx); must not overlap with any workspace)
+# 扩展插件目录（可选，不得与任何工作区重叠）
+plugins_dir = "plugins"
+
+# Authorized workspaces MUST remain at the bottom of the file (after all top-level keys above).
+# Copy this block to add more workspaces; relative paths resolve against config.toml.
+# 允许 AI 访问的工作区（必须位于所有顶层配置项之后，可复制追加多个）
+[[workspaces]]
+name = "demo"
+path = "demo-workspace"
+host = "local"

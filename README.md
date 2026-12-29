@@ -12,11 +12,11 @@ A Windows remote MCP (Model Context Protocol) gateway built with Python (`uv`) a
 
 - **27 Built-in MCP Tools Across 4 Access Levels** — Graduated permissions (`read` / `write` / `project` / `full`) covering workspace management, atomic hash-checked single & batch file operations, image reading, read-only Git inspection, live VS Code editor context (`vscode_get_context`), detached background jobs, background browser tabs, and Windows UIA desktop automation.
 - **OAuth 2.1 Designed for Long Sessions** — Full RFC 9728 / RFC 8414 / RFC 7591 (DCR) + PKCE S256 + 10-minute one-time pairing codes. Uses a 2-hour access token TTL and a 5-minute refresh-token rotation grace period to survive tunnel blips, concurrent multi-node refreshes, and brief gateway restarts without disconnecting, while keeping `pc-remote revoke` immediate across processes.
-- **Local-Only Control Panel (`/ui`)** — Loopback-only dashboard at `http://127.0.0.1:18731/ui` with a one-click Kill Switch (pause/resume all remote calls), live permission switching, pairing code generation, token revocation, and real-time audit logs.
+- **Local-Only Control Panel (`/ui`)** — Loopback-only dashboard at `http://127.0.0.1:18731/ui` with a one-click Kill Switch (pause/resume all remote calls), session-scoped permission switching (in-memory, resets on restart; switching to `full` starts the browser bridge dynamically), pairing code generation, token revocation, and real-time audit logs.
 - **Silent Background Execution** — Runs headlessly under `pythonw.exe` via Windows Task Scheduler (user-level, no admin required), with `CREATE_NO_WINDOW` applied across tool subprocesses (`git`, `rg`, PowerShell/cmd jobs, `taskkill`, `cloudflared`, and desktop notifications) to avoid console popups.
 - **Global CLI & Desktop Switch** — Install a user-level `pc-remote` command (without exposing `.venv\Scripts` on `PATH`) that auto-discovers `config.toml` from any directory, plus a resizable async WinForms desktop switch (`scripts/mcp-switch.ps1`) that launches pure user-mode background processes (avoiding AV/Task Scheduler blocks) and includes a one-click Gemini standalone side-window launcher.
 - **VS Code Companion Extension (`vscode-extension/`)** — Zero-dependency local extension (`scripts/install-vscode.ps1`) that syncs your active file, cursor line, selected code, open tabs, and diagnostics to `state\vscode_context.json` (zero network/API calls, workspace-sandboxed and sensitive-file filtered) so you can highlight code in VS Code and ask Gemini side-by-side.
-- **Resilient Cloudflare Tunnel Runner** — Auto-inherits Windows system proxy settings (excluding `127.0.0.1,localhost,::1`), forces HTTP/2 + IPv4 edge connections (`--protocol http2 --edge-ip-version 4`), runs an in-process backoff supervisor with Windows Job Object cleanup, and writes timestamped, auto-rotating logs.
+- **Resilient Cloudflare Tunnel Runner** — Auto-inherits Windows system proxy settings (excluding `127.0.0.1,localhost,::1`), passes the token via `--token-file` (keeping it out of process command lines), forces HTTP/2 + IPv4 edge connections (`--protocol http2 --edge-ip-version 4`), runs an in-process backoff supervisor with Windows Job Object cleanup, and writes timestamped, auto-rotating logs.
 - **Extensible Architecture** — Drop Python plugins into `plugins/`, add custom desktop backends (e.g., Windows Child Session), or route across multiple hosts via the workspace `host` field.
 
 ---
@@ -46,19 +46,20 @@ pc-remote-mcp Gateway (127.0.0.1:18731, headless pythonw.exe)
 - Windows 10 / 11
 - Python 3.11+
 - [`uv`](https://docs.astral.sh/uv/)
+- If PowerShell blocks local `.ps1` scripts on a fresh Windows install, run once: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` (or launch scripts with `-ExecutionPolicy Bypass`).
 
 ### 1. Clone, Install, and Initialize
 
 ```powershell
-git clone <your-repo-url> D:\gemini-mcp-remote
-cd D:\gemini-mcp-remote
+git clone https://github.com/DiorsYou/gemini-mcp-remote.git
+cd gemini-mcp-remote
 
 uv sync --extra dev
-.\.venv\Scripts\pc-remote.exe init --dir D:\gemini-mcp-remote
+.\.venv\Scripts\pc-remote.exe init --dir .
 .\scripts\install-cli.ps1
 ```
 
-This creates `config.toml`, `state\`, `plugins\`, a safe `demo-workspace\`, and registers a user-level `pc-remote` shim at `bin\pc-remote.cmd` (adding only `bin\` to your user `PATH`).
+This creates `config.toml` (defaulting to `access_level = "read"`), `state\`, `plugins\`, a safe `demo-workspace\`, and registers a user-level `pc-remote` shim at `bin\pc-remote.cmd` (adding only `bin\` to your user `PATH`).
 
 After opening a new terminal, `pc-remote` works from any directory and resolves `config.toml` in the following priority order:
 1. Explicit `--config` / `-c`
@@ -68,20 +69,37 @@ After opening a new terminal, `pc-remote` works from any directory and resolves 
 
 To uninstall the global CLI shim: `.\scripts\install-cli.ps1 -Uninstall`.
 
-> **Tip:** Start with `access_level = "read"` in `config.toml` while verifying connectivity, then raise it to `"write"`, `"project"`, or `"full"` as needed.
+To authorize your own project folder (beyond the default `demo-workspace`), append a `[[workspaces]]` block in `config.toml` and restart the gateway:
+
+```toml
+[[workspaces]]
+name = "my-project"
+path = "C:/path/to/my-project"
+host = "local"
+```
+
+> **Tip:** `pc-remote init` starts with `access_level = "read"` in `config.toml` so you can verify connectivity safely, then raise it to `"write"`, `"project"`, or `"full"` as needed.
 
 ### 2. Expose Over Public HTTPS (Pick One)
 
 Gemini Custom apps require a publicly reachable HTTPS endpoint.
 
 #### Option A: Cloudflare Named Tunnel (Fixed Custom Domain)
-1. Download official `cloudflared-windows-amd64.exe` from Cloudflare Releases and save it to `bin\cloudflared.exe`.
+1. Download official `cloudflared-windows-amd64.exe` from [Cloudflare Releases](https://github.com/cloudflare/cloudflared/releases) and save it to `bin\cloudflared.exe` (installing `cloudflared` on `PATH`, e.g. via `winget install Cloudflare.cloudflared`, also works).
 2. In Cloudflare Zero Trust (**Networks → Tunnels**), create a tunnel and map a public hostname (e.g., `mcp.example.com`) to `http://127.0.0.1:18731` (leave Path empty and Access disabled).
-3. Save your tunnel token locally (stored in `state\cf-tunnel-token.txt`, excluded by `.gitignore`) and verify connectivity:
+3. Run the script below once, paste the Dashboard Tunnel Token when prompted (input is hidden and saved locally to `state\cf-tunnel-token.txt`, excluded by `.gitignore`), verify connectivity, then press `Ctrl+C` to stop the foreground test before starting background mode in Step 3:
    ```powershell
    .\scripts\start-tunnel-token.ps1
    ```
-   Or, if you use a `tunnel.yml` config file:
+   Or, if you use a locally-managed `tunnel.yml` config file (note: `install-tasks.ps1` and `mcp-switch.ps1` manage token-mode tunnels only):
+   ```yaml
+   tunnel: <tunnel-id>
+   credentials-file: C:\Users\<you>\.cloudflared\<tunnel-id>.json
+   ingress:
+     - hostname: mcp.example.com
+       service: http://127.0.0.1:18731
+     - service: http_status:404
+   ```
    ```powershell
    .\scripts\start-tunnel-cloudflare.ps1 -Config .\tunnel.yml
    ```
@@ -91,14 +109,22 @@ For detailed Cloudflare Tunnel setup and Windows troubleshooting (such as root c
 
 #### Option B: Tailscale Funnel (Free Fixed Domain, No Custom Domain Needed)
 1. Install Tailscale (`winget install Tailscale.Tailscale`), sign in, and enable **MagicDNS** + **HTTPS / Funnel** in the Tailscale admin console.
-2. Start the funnel:
+2. Start the funnel (runs persistently in the background via the Tailscale service):
    ```powershell
    .\scripts\start-tunnel-tailscale.ps1 -Port 18731
    ```
 3. Copy the output `https://<host>.<tailnet>.ts.net` into `config.toml` as `public_url`.
 
 #### Option C: Cloudflare Quick Tunnel (Temporary Testing Only)
-> Generates a random URL on each restart, which invalidates OAuth bindings.
+> Requires `cloudflared` (`bin\cloudflared.exe` or on `PATH`). Generates a random URL on each restart, which invalidates OAuth bindings.
+
+Run the all-in-one demo script (starts Quick Tunnel with system proxy inheritance + HTTP/2, generates a pairing code, and starts the gateway):
+
+```powershell
+.\scripts\quick-demo.ps1
+```
+
+Or run the standalone Quick Tunnel script and copy the printed `https://<random>.trycloudflare.com` URL into `config.toml` as `public_url`:
 
 ```powershell
 .\scripts\start-tunnel-quick.ps1 -Port 18731
@@ -121,7 +147,7 @@ Choose whichever mode fits your workflow:
   # Remove scheduled tasks:
   .\scripts\install-tasks.ps1 -Unregister
   ```
-  Registers `PC Remote MCP Gateway` (and `PC Remote MCP Tunnel` when `bin\cloudflared.exe` + `state\cf-tunnel-token.txt` exist), writing timestamped logs to `state\gateway.log` and `state\tunnel.log`.
+  Registers `PC Remote MCP Gateway` (and `PC Remote MCP Tunnel` when `state\cf-tunnel-token.txt` and `bin\cloudflared.exe` or `cloudflared` on `PATH` exist), writing timestamped logs to `state\gateway.log` and `state\tunnel.log`.
 - **Foreground terminal mode (debugging):**
   ```powershell
   .\scripts\start-gateway.ps1
@@ -158,10 +184,10 @@ Syncs the active VS Code file, cursor position, selected code, and diagnostics t
    .\scripts\install-vscode.ps1 -Uninstall
    ```
 2. Reload VS Code (`Ctrl+Shift+P` → `Developer: Reload Window`). A subtle `MCP Sync` status bar item appears in the bottom-right corner (click to pause/resume anytime).
-3. Click **Gemini 侧窗** in the desktop switch (or launch `chrome.exe --app=https://gemini.google.com/app`) and dock it next to VS Code.
-4. **Just ask, or right-click to quote**: Highlight any code in VS Code and ask Gemini directly (context syncs automatically every 250ms), or right-click in the editor (**`MCP: 引用选中代码到 Gemini`**) or in the Explorer file tree (**`MCP: 引用此文件/目录到 Gemini`**) to copy a `@file:L1-L2` reference into the clipboard (`Ctrl+Alt+G` also works) and paste it into Gemini.
+3. Click **Gemini 侧窗** (Gemini Side Window) in the desktop switch (or run `Start-Process chrome --app=https://gemini.google.com/app` in PowerShell) and dock it next to VS Code.
+4. **Just ask, or right-click to quote**: Highlight any code in VS Code and ask Gemini directly (context syncs automatically every 250ms), or right-click in the editor (**`MCP: 引用选中代码到 Gemini`** / Quote selected code to Gemini) or in the Explorer file tree (**`MCP: 引用此文件/目录到 Gemini`** / Quote file/folder to Gemini) to copy a `@file:L1-L2` reference into the clipboard (`Ctrl+Alt+G` also works) and paste it into Gemini.
    - Purely local JSON sync (`state\vscode_context.json`), zero network or Cookie access;
-   - Both the extension and gateway enforce `denied_globs` and authorized `[[workspaces]]` boundaries (files outside authorized workspaces are never exposed).
+   - The extension filters built-in sensitive filename patterns locally, while the gateway enforces your configured `denied_globs` and authorized `[[workspaces]]` boundaries before exposing any path, selection, tab, or diagnostic to MCP clients (add your project directory under `[[workspaces]]` in `config.toml` and restart the gateway — see Step 1).
 
 ---
 
@@ -170,12 +196,13 @@ Syncs the active VS Code file, cursor position, selected code, and diagnostics t
 1. Open `edge://extensions` or `chrome://extensions`, enable **Developer mode**, and click **Load unpacked** → select `chrome-extension\`.
 2. Copy the 32-character lowercase extension ID and register the Native Messaging host (user-level HKCU, no admin required):
    ```powershell
-   .\scripts\register-chrome.ps1 -ExtensionId <32-char-id> -Browser Both -StateDir D:\gemini-mcp-remote\state
+   .\scripts\register-chrome.ps1 -ExtensionId <32-char-id> -Browser Both
    ```
-   `-Browser` accepts `Both` (default), `Edge`, or `Chrome`. Pass `-Unregister` to remove.
-3. Visit an HTTPS site you want AI assistance on, click the extension icon, and choose **Allow current site and connect**.
+   `-Browser` accepts `Both` (default), `Edge`, or `Chrome`. Pass `-StateDir <path>` only if you configured a custom `state_dir` (defaults to `<repo>\state`), and pass `-Unregister` to remove.
+3. Ensure the gateway is running with `full` access (set `access_level = "full"` in `config.toml` and restart, or switch to `full` in `http://127.0.0.1:18731/ui`, which starts the local browser bridge dynamically for the current session and resets on restart unless saved in `config.toml`).
+4. Visit an HTTPS site you want AI assistance on, click the extension icon, and choose **允许当前网站并连接** (Allow current site and connect).
    - Zero `cookies`, `history`, or `debugger` permissions;
-   - Operates only in muted background tabs and skips password/CAPTCHA/payment inputs;
+   - Operates only in muted background tabs and skips password, OTP/verification-code, and payment inputs;
    - Switching to the tab manually immediately hands control back to you.
 
 ---
@@ -190,10 +217,10 @@ Access levels are cumulative: `read` < `write` < `project` < `full`.
 | `read` | Files | `file_list`, `file_read`, `file_glob`, `file_search`, `file_batch_read`, `file_read_image` |
 | `read` | Git (Read-Only) | `git_status`, `git_diff`, `git_log` |
 | `read` | Editor Context | `vscode_get_context` |
-| `write` | System & Workspace | `notify_user`, `workspace_register` |
+| `write` | System | `notify_user` |
 | `write` | Files | `file_edit`, `file_write`, `file_batch_edit` |
 | `project` | Background Jobs | `job_run`, `job_list`, `job_logs`, `job_cancel` |
-| `full` | Browser & Desktop | `browser_bg`, `desktop_lease`, `desktop_observe`, `desktop_act` |
+| `full` | Workspace, Browser & Desktop | `workspace_register`, `browser_bg`, `desktop_lease`, `desktop_observe`, `desktop_act` |
 
 All tools expose accurate MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so read-only calls do not trigger unnecessary confirmation prompts.
 
@@ -287,11 +314,11 @@ All tools expose accurate MCP `annotations` (`readOnlyHint`, `destructiveHint`, 
 ## Security Model
 
 - **Loopback-only binding**: The gateway refuses to bind to non-loopback addresses (`listen_host` must be `127.0.0.1`, `localhost`, or `::1`) and validates HTTP `Host` headers against an allowlist to prevent DNS rebinding.
-- **No plaintext secrets on disk**: OAuth access tokens, refresh tokens, authorization codes, and pairing codes are stored only as SHA-256 digests in `state\oauth_state.json`. Pairing codes are single-use, expire in 10 minutes, and self-invalidate after 5 wrong guesses.
+- **Hashed OAuth state on disk**: OAuth access tokens, refresh tokens, authorization codes, and pairing codes are stored only as SHA-256 digests in `state\oauth_state.json`. Pairing codes are single-use, expire in 10 minutes, and self-invalidate after 5 wrong guesses. The Cloudflare Tunnel token (`state\cf-tunnel-token.txt`, passed to `cloudflared` via `--token-file` rather than CLI arguments) and ephemeral browser bridge token (`state\browser_bridge.json`) remain local inside gitignored `state\`.
 - **Local-only `/ui` isolation**: `/ui` and `/api/local/*` reject any request carrying reverse-proxy headers (`cf-connecting-ip`, `x-forwarded-for`, etc.) and require a custom `X-PC-Remote-UI: 1` header plus loopback `Origin` for mutations.
-- **Workspace & file guardrails**: `state_dir` cannot overlap with any workspace. Default `denied_globs` block `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*`, `id_ed25519*`, `credentials.json`, and `secrets.json`. File edits verify SHA-256 hashes before writing.
+- **Workspace & file guardrails**: Neither `state_dir` nor `plugins_dir` can overlap with any workspace. Default `denied_globs` block `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*`, `id_ed25519*`, `credentials.json`, and `secrets.json`. File edits verify SHA-256 hashes before writing.
 - **Git hygiene**: `.gitignore` excludes `config.toml`, `state/`, `bin/`, `tunnel.yml`, `*-token.txt`, `.venv/`, and `demo-workspace/`. Never commit secrets or tokens even to a private repository.
-- **Prompt injection caution**: Treat web pages and desktop window content read via `browser_bg` and `desktop_observe` as untrusted input. Avoid exposing directories containing credentials or confidential source code, and review commands carefully when `access_level = "full"`.
+- **Prompt injection caution**: Treat web pages and desktop window content read via `browser_bg` and `desktop_observe` as untrusted input. Avoid exposing directories containing credentials or confidential source code, and review commands carefully when `access_level` is `"project"` or `"full"`.
 
 ---
 
