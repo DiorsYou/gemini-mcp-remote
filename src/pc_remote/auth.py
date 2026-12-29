@@ -13,8 +13,12 @@ import asyncio
 import base64
 import hashlib
 import html
+import json
+import os
+import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,6 +46,29 @@ REFRESH_TOKEN_TTL_SEC = 30 * 24 * 3600
 REFRESH_ROTATION_GRACE_SEC = 300  # 5 分钟轮换宽限期：容忍隧道闪断丢响应与 Google 多节点并发刷新
 MAX_PAIRING_ATTEMPTS = 5
 MAX_CLIENTS = 64
+MAX_CSRF_TOKENS = 128
+MAX_REDIRECT_URIS = 8
+MAX_REGISTER_BODY_BYTES = 16 * 1024
+ALLOWED_GRANT_TYPES = frozenset({"authorization_code", "refresh_token"})
+ALLOWED_RESPONSE_TYPES = frozenset({"code"})
+ALLOWED_TOKEN_AUTH_METHODS = frozenset({"none", "client_secret_post", "client_secret_basic"})
+
+_PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+_PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
+
+_HTML_SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+_TOKEN_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+}
 
 
 def pkce_s256_challenge(verifier: str) -> str:
@@ -52,8 +79,13 @@ def pkce_s256_challenge(verifier: str) -> str:
 _PROXY_HEADERS = (
     "cf-connecting-ip",
     "cf-ray",
+    "cf-visitor",
+    "cdn-loop",
+    "true-client-ip",
+    "via",
     "x-forwarded-for",
     "x-forwarded-host",
+    "x-forwarded-port",
     "x-forwarded-proto",
     "x-real-ip",
     "forwarded",
@@ -62,12 +94,22 @@ _PROXY_HEADERS = (
 
 def extract_host_name(host_header: str) -> str:
     raw = (host_header or "").strip()
-    if not raw:
+    if not raw or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
         return ""
     if raw.startswith("["):
         end = raw.find("]")
-        return raw[1:end].lower() if end > 0 else ""
-    return raw.rsplit(":", 1)[0].lower() if ":" in raw else raw.lower()
+        if end <= 1:
+            return ""
+        rest = raw[end + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return ""
+        return raw[1:end].lower()
+    if ":" in raw:
+        host_part, port_part = raw.rsplit(":", 1)
+        if not host_part or not port_part.isdigit() or ":" in host_part:
+            return ""
+        return host_part.lower()
+    return raw.lower()
 
 
 def is_allowed_host_header(request: Request, config: AppConfig) -> bool:
@@ -93,13 +135,27 @@ def is_local_only_request(request: Request) -> bool:
 
 def validate_redirect_uri(uri: str, config: AppConfig) -> bool:
     """严格校验 OAuth 回调地址：仅允许白名单 HTTPS 主机或可选回环地址。"""
+    if not isinstance(uri, str) or not uri or len(uri) > 2048:
+        return False
+    if "\\" in uri or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in uri):
+        return False
     try:
         parsed = urlparse(uri)
     except ValueError:
         return False
     if parsed.fragment or not parsed.netloc:
         return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
     host = (parsed.hostname or "").lower()
+    if not host:
+        return False
     if parsed.scheme == "http":
         return config.allow_loopback_redirect and is_loopback_host(host)
     if parsed.scheme == "https":
@@ -125,12 +181,52 @@ class OAuthStore:
 
     def __init__(self, state_dir: Path, audit: AuditLogger, *, rotation_grace_sec: int = REFRESH_ROTATION_GRACE_SEC) -> None:
         self.path = state_dir / "oauth_state.json"
+        self._lock_path = state_dir / "oauth_state.lock"
         self.audit = audit
         self.rotation_grace_sec = max(0, int(rotation_grace_sec))
         self._lock = threading.Lock()
         # 仅驻留内存的短期幂等轮换缓存（绝不落盘明文令牌），用于吸收隧道闪断与并发刷新重试
         self._recent_rotations: dict[str, dict[str, Any]] = {}
         self._ensure_file()
+
+    @contextmanager
+    def _state_lock(self):
+        """进程内线程锁 + 跨进程文件锁，防止 pc-remote revoke/pair 与网关并发写入产生丢更新竞态。"""
+        with self._lock:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock_path.open("a+b") as fh:
+                if os.name == "nt":
+                    import msvcrt
+
+                    deadline = time.monotonic() + 10.0
+                    locked = False
+                    while True:
+                        fh.seek(0)
+                        try:
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            locked = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
+                    try:
+                        yield
+                    finally:
+                        if locked:
+                            fh.seek(0)
+                            try:
+                                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                            except OSError:
+                                pass
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _default(self) -> dict[str, Any]:
         return {
@@ -144,8 +240,9 @@ class OAuthStore:
 
     def _ensure_file(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
-            atomic_write_json(self.path, self._default())
+        with self._state_lock():
+            if not self.path.exists():
+                atomic_write_json(self.path, self._default())
 
     def _load(self) -> dict[str, Any]:
         data = read_json_or_default(self.path, self._default())
@@ -187,12 +284,25 @@ class OAuthStore:
         grant_types: list[str],
         response_types: list[str],
         token_endpoint_auth_method: str,
-    ) -> dict[str, Any]:
-        with self._lock:
+    ) -> dict[str, Any] | None:
+        with self._state_lock():
             data = self._load()
+            self._prune(data)
             if len(data["clients"]) >= MAX_CLIENTS:
-                oldest = sorted(data["clients"].items(), key=lambda kv: kv[1].get("created_at", 0))
-                for k, _ in oldest[: len(data["clients"]) - MAX_CLIENTS + 1]:
+                active_clients = {
+                    str(v.get("client_id", ""))
+                    for bucket in ("access_tokens", "refresh_tokens")
+                    for v in data[bucket].values()
+                }
+                evictable = sorted(
+                    ((k, v) for k, v in data["clients"].items() if k not in active_clients),
+                    key=lambda kv: kv[1].get("created_at", 0),
+                )
+                need = len(data["clients"]) - MAX_CLIENTS + 1
+                if len(evictable) < need:
+                    self._save(data)
+                    return None
+                for k, _ in evictable[:need]:
                     data["clients"].pop(k, None)
             client_id = "pcrm_" + generate_token(16)
             record = {
@@ -210,14 +320,14 @@ class OAuthStore:
         return record
 
     def get_client(self, client_id: str) -> dict[str, Any] | None:
-        with self._lock:
+        with self._state_lock():
             return self._load()["clients"].get(client_id)
 
     def create_pairing_code(self, ttl_sec: int = PAIRING_TTL_SEC) -> tuple[str, float]:
         code = generate_pairing_code()
         digest = sha256_text(normalize_pairing_code(code))
         expires_at = time.time() + ttl_sec
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             data["pairing_codes"][digest] = {
                 "expires_at": expires_at,
@@ -234,7 +344,7 @@ class OAuthStore:
         if not norm:
             return False, "请输入配对码。"
         digest = sha256_text(norm)
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             self._prune(data)
             active = {k: v for k, v in data["pairing_codes"].items() if not v.get("used")}
@@ -264,8 +374,13 @@ class OAuthStore:
     def issue_csrf(self, binding: str, ttl_sec: int = 600) -> str:
         token = generate_token(24)
         digest = sha256_text(token)
-        with self._lock:
+        with self._state_lock():
             data = self._load()
+            self._prune(data)
+            if len(data["csrf_tokens"]) >= MAX_CSRF_TOKENS:
+                oldest = sorted(data["csrf_tokens"].items(), key=lambda kv: float(kv[1].get("expires_at", 0)))
+                for k, _ in oldest[: len(data["csrf_tokens"]) - MAX_CSRF_TOKENS + 1]:
+                    data["csrf_tokens"].pop(k, None)
             data["csrf_tokens"][digest] = {
                 "binding": sha256_text(binding),
                 "expires_at": time.time() + ttl_sec,
@@ -278,7 +393,7 @@ class OAuthStore:
             return False
         digest = sha256_text(token)
         expected_binding = sha256_text(binding)
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             rec = data["csrf_tokens"].pop(digest, None)
             self._save(data)
@@ -300,7 +415,7 @@ class OAuthStore:
     ) -> str:
         code = generate_token(24)
         digest = sha256_text(code)
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             data["auth_codes"][digest] = {
                 "client_id": client_id,
@@ -316,7 +431,7 @@ class OAuthStore:
 
     def consume_auth_code(self, code: str) -> dict[str, Any] | None:
         digest = sha256_text(code)
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             rec = data["auth_codes"].pop(digest, None)
             self._save(data)
@@ -333,7 +448,7 @@ class OAuthStore:
         resource: str,
         now: float,
     ) -> tuple[dict[str, Any], str, str]:
-        """在已持有 _lock 的前提下生成一对新令牌并写入 data（尚未落盘）。"""
+        """在已持有 _state_lock 的前提下生成一对新令牌并写入 data（尚未落盘）。"""
         access_token = generate_token(32)
         refresh_token = generate_token(32)
         access_digest = sha256_text(access_token)
@@ -351,6 +466,7 @@ class OAuthStore:
             "resource": resource,
             "expires_at": now + REFRESH_TOKEN_TTL_SEC,
             "subject": "owner",
+            "access_digest": access_digest,
         }
         pair = {
             "access_token": access_token,
@@ -363,7 +479,7 @@ class OAuthStore:
 
     def issue_token_pair(self, *, client_id: str, scope: str, resource: str) -> dict[str, Any]:
         now = time.time()
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             pair, _, _ = self._mint_pair_into(
                 data,
@@ -384,7 +500,7 @@ class OAuthStore:
         issued_scope = "mcp"
         result_pair: dict[str, Any] | None = None
 
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             self._prune(data)
 
@@ -423,6 +539,9 @@ class OAuthStore:
                         data["refresh_tokens"].pop(digest, None)
                         self._save(data)
                         return None
+                    # 回收此前未送达的旧 replacement 及其配对 access_token，避免分叉出两条独立刷新链
+                    if replaced_by:
+                        self._pop_refresh_chain(data, replaced_by)
                     pair, new_acc_digest, new_ref_digest = self._mint_pair_into(
                         data,
                         client_id=issued_client,
@@ -430,6 +549,7 @@ class OAuthStore:
                         resource=resource,
                         now=now,
                     )
+                    rec["replaced_by"] = new_ref_digest
                     self._recent_rotations[digest] = {
                         "grace_until": grace_until,
                         "client_id": issued_client,
@@ -472,9 +592,33 @@ class OAuthStore:
             self.audit.log("oauth_tokens_issued", client_id=issued_client, scope=issued_scope)
         return result_pair
 
+    def _pop_refresh_chain(self, data: dict[str, Any], start_digest: str) -> bool:
+        """在持锁前提下撤销一条 refresh_token 及其 replaced_by 链与关联 access_token。"""
+        removed = False
+        cur = start_digest
+        seen: set[str] = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            rec = data["refresh_tokens"].pop(cur, None)
+            cached = self._recent_rotations.pop(cur, None)
+            next_digest = ""
+            if rec:
+                removed = True
+                if rec.get("access_digest"):
+                    data["access_tokens"].pop(str(rec["access_digest"]), None)
+                next_digest = str(rec.get("replaced_by") or "")
+            if cached:
+                removed = True
+                if cached.get("new_access_digest"):
+                    data["access_tokens"].pop(str(cached["new_access_digest"]), None)
+                if not next_digest and cached.get("new_refresh_digest"):
+                    next_digest = str(cached["new_refresh_digest"])
+            cur = next_digest
+        return removed
+
     def verify_access_token(self, token: str, expected_resource: str) -> TokenCheck:
         digest = sha256_text(token)
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             rec = data["access_tokens"].get(digest)
         if not rec:
@@ -493,34 +637,33 @@ class OAuthStore:
 
     def revoke_token(self, token: str) -> bool:
         digest = sha256_text(token)
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             removed_acc = data["access_tokens"].pop(digest, None)
-            removed_ref = data["refresh_tokens"].pop(digest, None)
-            removed = bool(removed_acc or removed_ref)
-            # 若撤销的是已轮换旧令牌或新令牌，同步吊销关联记录并清空宽限缓存
-            if removed_ref and removed_ref.get("replaced_by"):
-                data["refresh_tokens"].pop(str(removed_ref["replaced_by"]), None)
-            cached = self._recent_rotations.pop(digest, None)
-            if cached:
-                data["access_tokens"].pop(str(cached.get("new_access_digest", "")), None)
-                data["refresh_tokens"].pop(str(cached.get("new_refresh_digest", "")), None)
-                removed = True
+            removed_ref_chain = self._pop_refresh_chain(data, digest)
+            removed = bool(removed_acc or removed_ref_chain)
             for old_d in list(self._recent_rotations.keys()):
                 ent = self._recent_rotations[old_d]
-                if ent.get("new_refresh_digest") == digest or ent.get("new_access_digest") == digest:
+                if ent.get("new_refresh_digest") == digest:
+                    self._recent_rotations.pop(old_d, None)
+                    data["refresh_tokens"].pop(old_d, None)
+                    if ent.get("new_access_digest"):
+                        data["access_tokens"].pop(str(ent["new_access_digest"]), None)
+                    removed = True
+                elif ent.get("new_access_digest") == digest:
                     self._recent_rotations.pop(old_d, None)
                     data["refresh_tokens"].pop(old_d, None)
             for k in list(data["refresh_tokens"].keys()):
                 if data["refresh_tokens"][k].get("replaced_by") == digest:
                     data["refresh_tokens"].pop(k, None)
+                    self._recent_rotations.pop(k, None)
             self._save(data)
         if removed:
             self.audit.log("oauth_token_revoked")
         return removed
 
     def revoke_all(self) -> int:
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             active_refresh = sum(1 for v in data["refresh_tokens"].values() if not v.get("rotated_at"))
             count = len(data["access_tokens"]) + active_refresh + len(data["auth_codes"]) + len(data["pairing_codes"])
@@ -534,7 +677,7 @@ class OAuthStore:
         return count
 
     def active_grant_summary(self) -> dict[str, int]:
-        with self._lock:
+        with self._state_lock():
             data = self._load()
             self._prune(data)
             return {
@@ -605,6 +748,39 @@ class OAuthController:
     def __init__(self, config: AppConfig, store: OAuthStore) -> None:
         self.config = config
         self.store = store
+        self._rate_lock = threading.Lock()
+        self._rate_buckets: dict[str, list[float]] = {}
+
+    def _client_ip(self, request: Request) -> str:
+        cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+        if cf_ip:
+            return cf_ip[:64]
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",", 1)[0].strip()[:64]
+        return (request.client.host if request.client else "unknown")[:64]
+
+    def _check_rate_limit(self, bucket: str, request: Request, *, per_ip: int, global_limit: int, window_sec: float = 60.0) -> bool:
+        now = time.monotonic()
+        cutoff = now - window_sec
+        ip_key = f"{bucket}:ip:{self._client_ip(request)}"
+        glob_key = f"{bucket}:global"
+        with self._rate_lock:
+            if len(self._rate_buckets) > 512:
+                stale = [k for k, ts in self._rate_buckets.items() if not ts or ts[-1] <= cutoff]
+                for k in stale:
+                    self._rate_buckets.pop(k, None)
+            ip_hits = [t for t in self._rate_buckets.get(ip_key, []) if t > cutoff]
+            glob_hits = [t for t in self._rate_buckets.get(glob_key, []) if t > cutoff]
+            if len(ip_hits) >= per_ip or len(glob_hits) >= global_limit:
+                self._rate_buckets[ip_key] = ip_hits
+                self._rate_buckets[glob_key] = glob_hits
+                return False
+            ip_hits.append(now)
+            glob_hits.append(now)
+            self._rate_buckets[ip_key] = ip_hits
+            self._rate_buckets[glob_key] = glob_hits
+            return True
 
     @property
     def mcp_resource_url(self) -> str:
@@ -649,31 +825,95 @@ class OAuthController:
         )
 
     async def register(self, request: Request) -> Response:
+        if not self._check_rate_limit("register", request, per_ip=20, global_limit=60):
+            return JSONResponse(
+                {"error": "too_many_requests", "error_description": "Rate limit exceeded"},
+                status_code=429,
+                headers=_TOKEN_NO_STORE_HEADERS,
+            )
+        raw_body = await request.body()
+        if len(raw_body) > MAX_REGISTER_BODY_BYTES:
+            return JSONResponse(
+                {"error": "invalid_client_metadata", "error_description": "Request body too large"},
+                status_code=413,
+                headers=_TOKEN_NO_STORE_HEADERS,
+            )
         try:
-            body = await request.json()
+            body = json.loads(raw_body)
         except Exception:
-            return JSONResponse({"error": "invalid_client_metadata", "error_description": "Invalid JSON"}, status_code=400)
+            return JSONResponse(
+                {"error": "invalid_client_metadata", "error_description": "Invalid JSON"},
+                status_code=400,
+                headers=_TOKEN_NO_STORE_HEADERS,
+            )
         if not isinstance(body, dict):
-            return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+            return JSONResponse({"error": "invalid_client_metadata"}, status_code=400, headers=_TOKEN_NO_STORE_HEADERS)
         redirect_uris = body.get("redirect_uris")
-        if not isinstance(redirect_uris, list) or not redirect_uris or not all(isinstance(u, str) for u in redirect_uris):
-            return JSONResponse({"error": "invalid_redirect_uri", "error_description": "redirect_uris required"}, status_code=400)
+        if (
+            not isinstance(redirect_uris, list)
+            or not (1 <= len(redirect_uris) <= MAX_REDIRECT_URIS)
+            or not all(isinstance(u, str) for u in redirect_uris)
+        ):
+            return JSONResponse(
+                {"error": "invalid_redirect_uri", "error_description": "redirect_uris required (1..8 strings)"},
+                status_code=400,
+                headers=_TOKEN_NO_STORE_HEADERS,
+            )
         for uri in redirect_uris:
             if not validate_redirect_uri(uri, self.config):
                 return JSONResponse(
                     {"error": "invalid_redirect_uri", "error_description": f"Redirect host not allowed: {uri}"},
                     status_code=400,
+                    headers=_TOKEN_NO_STORE_HEADERS,
                 )
-        grant_types = body.get("grant_types") or ["authorization_code", "refresh_token"]
-        response_types = body.get("response_types") or ["code"]
-        auth_method = str(body.get("token_endpoint_auth_method") or "none")
+        raw_grants = body.get("grant_types")
+        if raw_grants is None:
+            grant_types = ["authorization_code", "refresh_token"]
+        elif isinstance(raw_grants, list) and raw_grants and all(isinstance(x, str) and x in ALLOWED_GRANT_TYPES for x in raw_grants):
+            grant_types = list(dict.fromkeys(raw_grants))
+        else:
+            return JSONResponse(
+                {"error": "invalid_client_metadata", "error_description": "Unsupported grant_types"},
+                status_code=400,
+                headers=_TOKEN_NO_STORE_HEADERS,
+            )
+        raw_resps = body.get("response_types")
+        if raw_resps is None:
+            response_types = ["code"]
+        elif isinstance(raw_resps, list) and raw_resps and all(isinstance(x, str) and x in ALLOWED_RESPONSE_TYPES for x in raw_resps):
+            response_types = list(dict.fromkeys(raw_resps))
+        else:
+            return JSONResponse(
+                {"error": "invalid_client_metadata", "error_description": "Unsupported response_types"},
+                status_code=400,
+                headers=_TOKEN_NO_STORE_HEADERS,
+            )
+        raw_auth_method = body.get("token_endpoint_auth_method")
+        if raw_auth_method is None:
+            auth_method = "none"
+        elif isinstance(raw_auth_method, str) and raw_auth_method in ALLOWED_TOKEN_AUTH_METHODS:
+            auth_method = raw_auth_method
+        else:
+            return JSONResponse(
+                {"error": "invalid_client_metadata", "error_description": "Unsupported token_endpoint_auth_method"},
+                status_code=400,
+                headers=_TOKEN_NO_STORE_HEADERS,
+            )
+        raw_name = body.get("client_name")
+        client_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else "MCP Client"
         record = self.store.register_client(
-            client_name=str(body.get("client_name") or "MCP Client"),
+            client_name=client_name,
             redirect_uris=redirect_uris,
-            grant_types=[str(x) for x in grant_types],
-            response_types=[str(x) for x in response_types],
+            grant_types=grant_types,
+            response_types=response_types,
             token_endpoint_auth_method=auth_method,
         )
+        if record is None:
+            return JSONResponse(
+                {"error": "temporarily_unavailable", "error_description": "Active client registry capacity reached"},
+                status_code=429,
+                headers=_TOKEN_NO_STORE_HEADERS,
+            )
         return JSONResponse(
             {
                 "client_id": record["client_id"],
@@ -685,6 +925,7 @@ class OAuthController:
                 "token_endpoint_auth_method": record["token_endpoint_auth_method"],
             },
             status_code=201,
+            headers=_TOKEN_NO_STORE_HEADERS,
         )
 
     def _validate_auth_params(self, params: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
@@ -701,19 +942,21 @@ class OAuthController:
             return None, "非法的 redirect_uri。"
         if response_type != "code":
             return None, "仅支持 response_type=code。"
-        if method != "S256" or len(code_challenge) < 32:
+        if method != "S256" or not _PKCE_CHALLENGE_RE.fullmatch(code_challenge):
             return None, "必须提供有效的 PKCE S256 参数。"
         return client, ""
 
     def _binding_str(self, params: dict[str, str]) -> str:
         keys = ("client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "scope", "resource")
-        return "|".join(params.get(k, "") for k in keys)
+        return json.dumps([params.get(k, "") for k in keys], ensure_ascii=False)
 
     async def authorize_get(self, request: Request) -> Response:
+        if not self._check_rate_limit("authorize", request, per_ip=30, global_limit=120):
+            return HTMLResponse("<h3>请求过于频繁</h3><p>请稍后重试。</p>", status_code=429, headers=_HTML_SECURITY_HEADERS)
         params = {k: str(v) for k, v in request.query_params.items()}
         client, err = self._validate_auth_params(params)
         if err or client is None:
-            return HTMLResponse(f"<h3>授权参数无效</h3><p>{html.escape(err)}</p>", status_code=400)
+            return HTMLResponse(f"<h3>授权参数无效</h3><p>{html.escape(err)}</p>", status_code=400, headers=_HTML_SECURITY_HEADERS)
         keep_keys = ("client_id", "redirect_uri", "response_type", "state", "code_challenge", "code_challenge_method", "scope", "resource")
         hidden = {k: params[k] for k in keep_keys if k in params}
         csrf = self.store.issue_csrf(self._binding_str(hidden))
@@ -724,15 +967,18 @@ class OAuthController:
                 access_level=self.config.access_level,
                 csrf_token=csrf,
                 hidden_fields=hidden,
-            )
+            ),
+            headers=_HTML_SECURITY_HEADERS,
         )
 
     async def authorize_post(self, request: Request) -> Response:
+        if not self._check_rate_limit("authorize", request, per_ip=30, global_limit=120):
+            return HTMLResponse("<h3>请求过于频繁</h3><p>请稍后重试。</p>", status_code=429, headers=_HTML_SECURITY_HEADERS)
         form = await request.form()
         params = {k: str(v) for k, v in form.items()}
         client, err = self._validate_auth_params(params)
         if err or client is None:
-            return HTMLResponse(f"<h3>授权参数无效</h3><p>{html.escape(err)}</p>", status_code=400)
+            return HTMLResponse(f"<h3>授权参数无效</h3><p>{html.escape(err)}</p>", status_code=400, headers=_HTML_SECURITY_HEADERS)
         keep_keys = ("client_id", "redirect_uri", "response_type", "state", "code_challenge", "code_challenge_method", "scope", "resource")
         hidden = {k: params[k] for k in keep_keys if k in params}
         binding = self._binding_str(hidden)
@@ -749,6 +995,7 @@ class OAuthController:
                     error="页面已过期，请重新提交配对码。",
                 ),
                 status_code=403,
+                headers=_HTML_SECURITY_HEADERS,
             )
 
         ok, pair_err = self.store.consume_pairing_code(params.get("pairing_code", ""))
@@ -766,6 +1013,7 @@ class OAuthController:
                     error=pair_err,
                 ),
                 status_code=403,
+                headers=_HTML_SECURITY_HEADERS,
             )
 
         code = self.store.create_auth_code(
@@ -780,17 +1028,21 @@ class OAuthController:
         if params.get("state"):
             qs["state"] = params["state"]
         sep = "&" if "?" in params["redirect_uri"] else "?"
-        return RedirectResponse(f"{params['redirect_uri']}{sep}{urlencode(qs)}", status_code=302)
+        return RedirectResponse(
+            f"{params['redirect_uri']}{sep}{urlencode(qs)}",
+            status_code=302,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
 
     async def token(self, request: Request) -> Response:
         form = await request.form()
         grant_type = str(form.get("grant_type", ""))
-        client_id = str(form.get("client_id", ""))
+        client_id = str(form.get("client_id", "")).strip()
         auth_header = request.headers.get("authorization", "")
         if not client_id and auth_header.lower().startswith("basic "):
             try:
                 decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
-                client_id = decoded.split(":", 1)[0]
+                client_id = decoded.split(":", 1)[0].strip()
             except Exception:
                 pass
 
@@ -801,40 +1053,62 @@ class OAuthController:
             rec = self.store.consume_auth_code(code)
             if not rec:
                 self.store.audit.log("oauth_token_error", grant_type=grant_type, reason="invalid_code", client_id=client_id)
-                return JSONResponse({"error": "invalid_grant", "error_description": "Invalid or expired code"}, status_code=400)
-            if client_id and rec["client_id"] != client_id:
+                return JSONResponse(
+                    {"error": "invalid_grant", "error_description": "Invalid or expired code"},
+                    status_code=400,
+                    headers=_TOKEN_NO_STORE_HEADERS,
+                )
+            if not client_id or rec["client_id"] != client_id:
                 self.store.audit.log("oauth_token_error", grant_type=grant_type, reason="client_id_mismatch", client_id=client_id)
-                return JSONResponse({"error": "invalid_grant", "error_description": "client_id mismatch"}, status_code=400)
-            if redirect_uri and rec["redirect_uri"] != redirect_uri:
+                return JSONResponse(
+                    {"error": "invalid_grant", "error_description": "client_id mismatch"},
+                    status_code=400,
+                    headers=_TOKEN_NO_STORE_HEADERS,
+                )
+            if not redirect_uri or rec["redirect_uri"] != redirect_uri:
                 self.store.audit.log("oauth_token_error", grant_type=grant_type, reason="redirect_uri_mismatch", client_id=client_id)
-                return JSONResponse({"error": "invalid_grant", "error_description": "redirect_uri mismatch"}, status_code=400)
-            if not verifier or not constant_time_equal(pkce_s256_challenge(verifier), str(rec["code_challenge"])):
+                return JSONResponse(
+                    {"error": "invalid_grant", "error_description": "redirect_uri mismatch"},
+                    status_code=400,
+                    headers=_TOKEN_NO_STORE_HEADERS,
+                )
+            if not _PKCE_VERIFIER_RE.fullmatch(verifier) or not constant_time_equal(
+                pkce_s256_challenge(verifier), str(rec["code_challenge"])
+            ):
                 self.store.audit.log("oauth_token_error", grant_type=grant_type, reason="pkce_failed", client_id=client_id)
-                return JSONResponse({"error": "invalid_grant", "error_description": "PKCE verification failed"}, status_code=400)
+                return JSONResponse(
+                    {"error": "invalid_grant", "error_description": "PKCE verification failed"},
+                    status_code=400,
+                    headers=_TOKEN_NO_STORE_HEADERS,
+                )
             pair = self.store.issue_token_pair(
                 client_id=str(rec["client_id"]),
                 scope=str(rec.get("scope", "mcp")),
                 resource=str(rec.get("resource", "")),
             )
-            return JSONResponse(pair)
+            return JSONResponse(pair, headers=_TOKEN_NO_STORE_HEADERS)
 
         if grant_type == "refresh_token":
             refresh_token = str(form.get("refresh_token", ""))
             pair = self.store.rotate_refresh_token(refresh_token, client_id)
             if not pair:
                 self.store.audit.log("oauth_token_error", grant_type=grant_type, reason="invalid_refresh_token", client_id=client_id)
-                return JSONResponse({"error": "invalid_grant", "error_description": "Invalid or expired refresh_token"}, status_code=400)
-            return JSONResponse(pair)
+                return JSONResponse(
+                    {"error": "invalid_grant", "error_description": "Invalid or expired refresh_token"},
+                    status_code=400,
+                    headers=_TOKEN_NO_STORE_HEADERS,
+                )
+            return JSONResponse(pair, headers=_TOKEN_NO_STORE_HEADERS)
 
         self.store.audit.log("oauth_token_error", grant_type=grant_type, reason="unsupported_grant_type", client_id=client_id)
-        return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
+        return JSONResponse({"error": "unsupported_grant_type"}, status_code=400, headers=_TOKEN_NO_STORE_HEADERS)
 
     async def revoke(self, request: Request) -> Response:
         form = await request.form()
         token = str(form.get("token", ""))
         if token:
             self.store.revoke_token(token)
-        return JSONResponse({})
+        return JSONResponse({}, headers=_TOKEN_NO_STORE_HEADERS)
 
     def verify_request(self, request: Request) -> TokenCheck:
         auth = request.headers.get("authorization", "")

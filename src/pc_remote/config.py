@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,18 +65,50 @@ def allowed_hostnames(config: "AppConfig") -> set[str]:
     return names
 
 
+_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _is_valid_hostname(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.split(".")
+    return all(bool(_HOSTNAME_LABEL_RE.fullmatch(label)) for label in labels)
+
+
 def normalize_public_url(url: str) -> str:
     """校验并标准化公网 HTTPS 源地址（不带路径/查询参数/末尾斜杠）。"""
-    raw = url.strip().rstrip("/")
+    raw = (url or "").strip().rstrip("/")
+    if not raw or len(raw) > 2048:
+        raise ValueError(f"public_url 非法: {url!r}")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw) or any(ch in raw for ch in ("\\", "<", ">", '"', "'", "`", "@")):
+        raise ValueError(f"public_url 包含非法字符: {url!r}")
     parsed = urlparse(raw)
     if parsed.scheme not in ("https", "http"):
         raise ValueError(f"public_url 必须是 https:// 地址: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"public_url 不能包含用户信息: {url!r}")
+    host = (parsed.hostname or "").lower()
+    if not _is_valid_hostname(host):
+        raise ValueError(f"public_url 主机名非法: {url!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"public_url 端口非法: {url!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"public_url 端口越界: {url!r}")
     # 仅允许本机回环地址在单元测试/本地调试中使用 http
-    if parsed.scheme == "http" and not is_loopback_host(parsed.hostname or ""):
+    if parsed.scheme == "http" and not is_loopback_host(host):
         raise ValueError(f"非本机地址必须使用 https://: {url!r}")
     if not parsed.netloc or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         raise ValueError(f"public_url 只能包含协议、主机和可选端口，不能带路径: {url!r}")
-    return f"{parsed.scheme}://{parsed.netloc}"
+    host_fmt = f"[{host}]" if ":" in host else host
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    return f"{parsed.scheme}://{netloc}"
 
 
 def is_path_within(child: Path, parent: Path) -> bool:
@@ -119,7 +152,6 @@ class AppConfig:
     max_search_matches: int = 200
     job_retention_count: int = 200
     desktop_overlay_enabled: bool = True
-    desktop_allow_screen_fallback: bool = False
     plugins_dir: Path | None = None
     allow_sensitive_reads: bool = False
 
@@ -143,10 +175,16 @@ class AppConfig:
             if ws.name in names:
                 raise ValueError(f"工作区名称重复: {ws.name}")
             names.add(ws.name)
-            # 严禁状态目录（含 OAuth 摘要与桥接密钥）落在任何共享工作区内，也不允许反过来包住
+            # 严禁状态目录（含 OAuth 摘要与桥接密钥）或插件目录落在任何共享工作区内，也不允许反过来包住
             if is_path_within(self.state_dir, ws.path) or is_path_within(ws.path, self.state_dir):
                 raise ValueError(
                     f"安全冲突：state_dir ({self.state_dir}) 不能与工作区 ({ws.path}) 互相包含"
+                )
+            if self.plugins_dir is not None and (
+                is_path_within(self.plugins_dir, ws.path) or is_path_within(ws.path, self.plugins_dir)
+            ):
+                raise ValueError(
+                    f"安全冲突：plugins_dir ({self.plugins_dir}) 不能与工作区 ({ws.path}) 互相包含"
                 )
 
 
@@ -194,7 +232,6 @@ def load_config(config_path: Path | None = None, **overrides: object) -> AppConf
         max_search_matches=int(data.get("max_search_matches", 200)),
         job_retention_count=int(data.get("job_retention_count", 200)),
         desktop_overlay_enabled=bool(data.get("desktop_overlay_enabled", True)),
-        desktop_allow_screen_fallback=bool(data.get("desktop_allow_screen_fallback", False)),
         plugins_dir=(
             resolve_path(data["plugins_dir"], base_dir / "plugins") if data.get("plugins_dir") else None
         ),

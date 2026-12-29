@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -27,6 +28,33 @@ def _rotate_if_large(log_path: Path, max_bytes: int = _MAX_LOG_BYTES) -> None:
         pass
 
 
+def _parse_windows_proxy_server(raw: str) -> str | None:
+    """解析 Windows Internet Settings ProxyServer（兼容单地址与 http=...;https=... 分协议格式）。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "=" in text or ";" in text:
+        mapping: dict[str, str] = {}
+        for part in text.split(";"):
+            item = part.strip()
+            if not item or "=" not in item:
+                continue
+            scheme, val = item.split("=", 1)
+            k = scheme.strip().lower()
+            v = val.strip()
+            if k and v:
+                mapping[k] = v
+        for key in ("https", "http"):
+            if key in mapping:
+                chosen = mapping[key]
+                return chosen if "://" in chosen else f"http://{chosen}"
+        if "socks" in mapping:
+            chosen = mapping["socks"]
+            return chosen if "://" in chosen else f"socks5://{chosen}"
+        return None
+    return text if "://" in text else f"http://{text}"
+
+
 def _windows_system_proxy() -> str | None:
     if os.environ.get("HTTPS_PROXY"):
         return os.environ["HTTPS_PROXY"]
@@ -35,8 +63,7 @@ def _windows_system_proxy() -> str | None:
             enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
             server, _ = winreg.QueryValueEx(key, "ProxyServer")
             if int(enabled) == 1 and server:
-                raw = str(server).strip()
-                return raw if "://" in raw else f"http://{raw}"
+                return _parse_windows_proxy_server(str(server))
     except OSError:
         return None
     return None
@@ -118,7 +145,15 @@ def _assign_process_to_job(job: int | None, proc: subprocess.Popen[bytes]) -> No
         pass
 
 
-def _build_cloudflared_cmd(cf_exe: Path, token: str) -> list[str]:
+def _find_cloudflared(root: Path) -> Path | None:
+    local_exe = root / "bin" / "cloudflared.exe"
+    if local_exe.is_file():
+        return local_exe
+    found = shutil.which("cloudflared")
+    return Path(found) if found else None
+
+
+def _build_cloudflared_cmd(cf_exe: Path, token_file: Path) -> list[str]:
     protocol = os.environ.get("PC_REMOTE_CF_PROTOCOL", "http2").strip() or "http2"
     edge_ip_version = os.environ.get("PC_REMOTE_CF_EDGE_IP_VERSION", "4").strip() or "4"
     cmd = [str(cf_exe), "tunnel", "--no-autoupdate"]
@@ -126,20 +161,38 @@ def _build_cloudflared_cmd(cf_exe: Path, token: str) -> list[str]:
         cmd.extend(["--protocol", protocol])
     if edge_ip_version in ("4", "6", "auto"):
         cmd.extend(["--edge-ip-version", edge_ip_version])
-    cmd.extend(["--grace-period", "10s", "run", "--token", token])
+    cmd.extend(["--grace-period", "10s", "run", "--token-file", str(token_file)])
     return cmd
+
+
+def _normalize_token_file(token_file: Path) -> bool:
+    """校验 token 文件非空；若开头带 UTF-8 BOM（Notepad/PS5.1 常见），就地去除 BOM 以兼容 cloudflared --token-file。"""
+    if not token_file.is_file():
+        return False
+    raw = token_file.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        cleaned = raw[3:]
+        tmp = token_file.with_name(f".{token_file.name}.tmp")
+        try:
+            tmp.write_bytes(cleaned)
+            os.replace(tmp, token_file)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        raw = cleaned
+    return bool(raw.decode("utf-8", errors="replace").strip())
 
 
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
     token_file = root / "state" / "cf-tunnel-token.txt"
-    cf_exe = root / "bin" / "cloudflared.exe"
+    cf_exe = _find_cloudflared(root)
     log_file = root / "state" / "tunnel.log"
 
-    if not token_file.is_file() or not cf_exe.is_file():
-        return 1
-    token = token_file.read_text(encoding="utf-8").strip()
-    if not token:
+    if cf_exe is None or not _normalize_token_file(token_file):
         return 1
 
     stop_requested = False
@@ -180,7 +233,7 @@ def main() -> int:
                 env.pop("HTTPS_PROXY", None)
                 env.pop("HTTP_PROXY", None)
 
-            cmd = _build_cloudflared_cmd(cf_exe, token)
+            cmd = _build_cloudflared_cmd(cf_exe, token_file)
             started_at = time.monotonic()
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 

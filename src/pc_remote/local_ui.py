@@ -18,8 +18,25 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from .auth import OAuthStore, is_local_only_request
-from .config import ACCESS_ORDER, is_loopback_host
+from .config import ACCESS_ORDER, has_access, is_loopback_host
 from .tools import AppContext
+
+_UI_SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+_LOCAL_API_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+}
 
 _UI_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -117,10 +134,22 @@ function render(s) {
     pauseBtn.className = "warn";
   }
   document.getElementById("accessSel").value = s.access_level;
-  document.getElementById("summary").innerHTML =
-    `公网端点：<strong>${s.public_url}/mcp</strong> · 版本：<strong>${s.version}</strong> · ` +
-    `已授权客户端：<strong>${s.oauth.clients}</strong> · 活跃令牌：<strong>${s.oauth.active_access_tokens}</strong> · ` +
-    `可见工具数：<strong>${s.visible_tool_count}</strong>`;
+  const summaryEl = document.getElementById("summary");
+  const summaryParts = [
+    ["公网端点：", `${s.public_url}/mcp`],
+    [" · 版本：", String(s.version ?? "")],
+    [" · 已授权客户端：", String(s.oauth?.clients ?? 0)],
+    [" · 活跃令牌：", String(s.oauth?.active_access_tokens ?? 0)],
+    [" · 可见工具数：", String(s.visible_tool_count ?? 0)],
+  ];
+  const nodes = [];
+  for (const [label, val] of summaryParts) {
+    nodes.push(document.createTextNode(label));
+    const strong = document.createElement("strong");
+    strong.textContent = val;
+    nodes.push(strong);
+  }
+  summaryEl.replaceChildren(...nodes);
   document.getElementById("workspaces").textContent = JSON.stringify(s.workspaces, null, 2);
   document.getElementById("bridge").textContent = JSON.stringify(s.browser_bridge, null, 2);
   document.getElementById("audit").textContent = s.recent_audit.map(x => JSON.stringify(x)).join("\\n") || "(暂无日志)";
@@ -147,7 +176,14 @@ document.getElementById("applyAccess").onclick = async () => {
 
 document.getElementById("genPair").onclick = async () => {
   const r = await api("/api/local/pair", "POST", {});
-  msgEl.innerHTML = `一次性配对码：<span class="code">${r.pairing_code}</span>（有效期至 ${r.expires_at}，切勿发给陌生人）`;
+  const codeSpan = document.createElement("span");
+  codeSpan.className = "code";
+  codeSpan.textContent = String(r.pairing_code ?? "");
+  msgEl.replaceChildren(
+    document.createTextNode("一次性配对码："),
+    codeSpan,
+    document.createTextNode(`（有效期至 ${String(r.expires_at ?? "")}，切勿发给陌生人）`)
+  );
   await refresh();
 };
 
@@ -178,28 +214,54 @@ def _read_recent_audit(log_path: Path, limit: int = 40) -> list[dict[str, Any]]:
     return out
 
 
-def _guard_local_post(request: Request) -> Response | None:
+def _guard_local_post(request: Request, listen_port: int) -> Response | None:
     if not is_local_only_request(request):
-        return JSONResponse({"error": "forbidden: local loopback only"}, status_code=403)
+        return JSONResponse({"error": "forbidden: local loopback only"}, status_code=403, headers=_LOCAL_API_HEADERS)
     if request.headers.get("x-pc-remote-ui") != "1":
-        return JSONResponse({"error": "forbidden: missing ui header"}, status_code=403)
-    origin = request.headers.get("origin", "")
+        return JSONResponse({"error": "forbidden: missing ui header"}, status_code=403, headers=_LOCAL_API_HEADERS)
+    origin = request.headers.get("origin", "").strip()
     if origin:
-        parsed = urlparse(origin)
-        if not is_loopback_host(parsed.hostname or ""):
-            return JSONResponse({"error": "forbidden: cross-origin blocked"}, status_code=403)
+        if "\\" in origin or "@" in origin or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in origin):
+            return JSONResponse({"error": "forbidden: cross-origin blocked"}, status_code=403, headers=_LOCAL_API_HEADERS)
+        try:
+            parsed = urlparse(origin)
+            origin_port = parsed.port if parsed.port is not None else (80 if parsed.scheme == "http" else None)
+        except ValueError:
+            return JSONResponse({"error": "forbidden: cross-origin blocked"}, status_code=403, headers=_LOCAL_API_HEADERS)
+        expected_port = request.url.port or listen_port
+        if (
+            parsed.scheme != "http"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+            or not is_loopback_host(parsed.hostname or "")
+            or origin_port != expected_port
+        ):
+            return JSONResponse({"error": "forbidden: cross-origin blocked"}, status_code=403, headers=_LOCAL_API_HEADERS)
     return None
+
+
+async def _read_json_dict(request: Request) -> tuple[dict[str, Any] | None, Response | None]:
+    try:
+        body = await request.json()
+    except Exception:
+        return None, JSONResponse({"error": "invalid json body"}, status_code=400, headers=_LOCAL_API_HEADERS)
+    if not isinstance(body, dict):
+        return None, JSONResponse({"error": "json object required"}, status_code=400, headers=_LOCAL_API_HEADERS)
+    return body, None
 
 
 def make_local_ui_handlers(ctx: AppContext, store: OAuthStore, version: str):
     async def ui_page(request: Request) -> Response:
         if not is_local_only_request(request):
-            return JSONResponse({"error": "forbidden: local loopback only"}, status_code=403)
-        return HTMLResponse(_UI_HTML)
+            return JSONResponse({"error": "forbidden: local loopback only"}, status_code=403, headers=_LOCAL_API_HEADERS)
+        return HTMLResponse(_UI_HTML, headers=_UI_SECURITY_HEADERS)
 
     async def local_status(request: Request) -> Response:
         if not is_local_only_request(request):
-            return JSONResponse({"error": "forbidden: local loopback only"}, status_code=403)
+            return JSONResponse({"error": "forbidden: local loopback only"}, status_code=403, headers=_LOCAL_API_HEADERS)
         eff = str(ctx.extra.get("effective_access") or ctx.config.access_level)
         return JSONResponse(
             {
@@ -213,33 +275,45 @@ def make_local_ui_handlers(ctx: AppContext, store: OAuthStore, version: str):
                 "workspaces": ctx.workspaces.list_workspaces(),
                 "browser_bridge": ctx.browser_bridge.status_summary(),
                 "recent_audit": _read_recent_audit(ctx.audit.log_path, 40),
-            }
+            },
+            headers=_LOCAL_API_HEADERS,
         )
 
     async def local_pause(request: Request) -> Response:
-        blocked = _guard_local_post(request)
+        blocked = _guard_local_post(request, ctx.config.listen_port)
         if blocked:
             return blocked
-        body = await request.json()
+        body, err = await _read_json_dict(request)
+        if err or body is None:
+            return err  # type: ignore[return-value]
         paused = bool(body.get("paused", True))
         ctx.extra["paused"] = paused
         ctx.audit.log("kill_switch_toggled", paused=paused)
-        return JSONResponse({"ok": True, "paused": paused})
+        return JSONResponse({"ok": True, "paused": paused}, headers=_LOCAL_API_HEADERS)
 
     async def local_access(request: Request) -> Response:
-        blocked = _guard_local_post(request)
+        blocked = _guard_local_post(request, ctx.config.listen_port)
         if blocked:
             return blocked
-        body = await request.json()
+        body, err = await _read_json_dict(request)
+        if err or body is None:
+            return err  # type: ignore[return-value]
         level = str(body.get("access_level") or "")
         if level not in ACCESS_ORDER:
-            return JSONResponse({"error": f"invalid access_level: {level}"}, status_code=400)
+            return JSONResponse({"error": f"invalid access_level: {level}"}, status_code=400, headers=_LOCAL_API_HEADERS)
         ctx.extra["effective_access"] = level
+        if (
+            has_access(level, "full")
+            and ctx.extra.get("start_bridge", True)
+            and ctx.browser_bridge is not None
+            and getattr(ctx.browser_bridge, "port", None) is None
+        ):
+            await ctx.browser_bridge.start()
         ctx.audit.log("access_level_changed", access_level=level)
-        return JSONResponse({"ok": True, "access_level": level})
+        return JSONResponse({"ok": True, "access_level": level}, headers=_LOCAL_API_HEADERS)
 
     async def local_pair(request: Request) -> Response:
-        blocked = _guard_local_post(request)
+        blocked = _guard_local_post(request, ctx.config.listen_port)
         if blocked:
             return blocked
         code, exp = store.create_pairing_code(ttl_sec=600)
@@ -249,14 +323,15 @@ def make_local_ui_handlers(ctx: AppContext, store: OAuthStore, version: str):
                 "pairing_code": code,
                 "expires_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp)),
                 "nonce": secrets.token_hex(4),
-            }
+            },
+            headers=_LOCAL_API_HEADERS,
         )
 
     async def local_revoke(request: Request) -> Response:
-        blocked = _guard_local_post(request)
+        blocked = _guard_local_post(request, ctx.config.listen_port)
         if blocked:
             return blocked
         count = store.revoke_all()
-        return JSONResponse({"ok": True, "revoked_count": count})
+        return JSONResponse({"ok": True, "revoked_count": count}, headers=_LOCAL_API_HEADERS)
 
     return ui_page, local_status, local_pause, local_access, local_pair, local_revoke

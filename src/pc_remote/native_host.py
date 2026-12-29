@@ -10,6 +10,11 @@ import sys
 import threading
 from pathlib import Path
 
+from .config import is_loopback_host
+
+_MAX_AUTH_LINE_BYTES = 65536
+_MAX_MSG_LINE_BYTES = 8 * 1024 * 1024
+
 
 def _set_binary_stdio() -> None:
     if os.name == "nt":
@@ -62,53 +67,93 @@ def _connect_bridge(state_dir: Path) -> socket.socket | None:
     if not info_file.is_file():
         return None
     info = json.loads(info_file.read_text(encoding="utf-8"))
-    sock = socket.create_connection((str(info["host"]), int(info["port"])), timeout=5.0)
-    sock.settimeout(None)
-    auth_line = json.dumps({"type": "auth", "token": str(info["token"])}) + "\n"
-    sock.sendall(auth_line.encode("utf-8"))
-    rfile = sock.makefile("rb")
-    reply = rfile.readline()
-    rfile.close()
-    if not reply or json.loads(reply.decode("utf-8")).get("type") != "auth_ok":
-        sock.close()
+    if not isinstance(info, dict):
         return None
-    return sock
+    host = str(info.get("host") or "").strip()
+    token = str(info.get("token") or "")
+    port = int(info["port"])
+    if not is_loopback_host(host) or not (1 <= port <= 65535) or not token:
+        return None
+    sock = socket.create_connection((host, port), timeout=5.0)
+    try:
+        sock.settimeout(5.0)
+        auth_line = json.dumps({"type": "auth", "token": token}) + "\n"
+        sock.sendall(auth_line.encode("utf-8"))
+        with sock.makefile("rb") as rfile:
+            reply = rfile.readline(_MAX_AUTH_LINE_BYTES)
+        if not reply or (len(reply) >= _MAX_AUTH_LINE_BYTES and not reply.endswith(b"\n")):
+            sock.close()
+            return None
+        reply_obj = json.loads(reply.decode("utf-8"))
+        if not isinstance(reply_obj, dict) or reply_obj.get("type") != "auth_ok":
+            sock.close()
+            return None
+        sock.settimeout(None)
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
 
 
 def main() -> int:
     _set_binary_stdio()
     state_dir = _resolve_state_dir()
     stop_evt = threading.Event()
+    sock_lock = threading.Lock()
     sock_box: list[socket.socket | None] = [None]
+
+    def _get_sock() -> socket.socket | None:
+        with sock_lock:
+            return sock_box[0]
+
+    def _set_sock(new_sock: socket.socket | None) -> None:
+        with sock_lock:
+            sock_box[0] = new_sock
+
+    def _close_sock(target: socket.socket | None = None) -> None:
+        with sock_lock:
+            cur = sock_box[0]
+            if target is not None and cur is not target:
+                s = target
+            else:
+                s = cur
+                sock_box[0] = None
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def tcp_to_chrome() -> None:
         while not stop_evt.is_set():
-            sock = sock_box[0]
+            sock = _get_sock()
             if sock is None:
                 try:
                     sock = _connect_bridge(state_dir)
-                except OSError:
+                except (OSError, ValueError, KeyError, TypeError):
                     sock = None
                 if sock is None:
                     stop_evt.wait(1.0)
                     continue
-                sock_box[0] = sock
+                _set_sock(sock)
             try:
                 with sock.makefile("rb") as rf:
                     while not stop_evt.is_set():
-                        line = rf.readline()
+                        line = rf.readline(_MAX_MSG_LINE_BYTES)
                         if not line:
                             break
+                        if len(line) >= _MAX_MSG_LINE_BYTES and not line.endswith(b"\n"):
+                            break
                         msg = json.loads(line.decode("utf-8"))
-                        _write_native_message(msg)
-            except (OSError, json.JSONDecodeError):
+                        if isinstance(msg, dict):
+                            _write_native_message(msg)
+            except (OSError, ValueError, UnicodeDecodeError):
                 pass
             finally:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                sock_box[0] = None
+                _close_sock(sock)
                 if not stop_evt.is_set():
                     stop_evt.wait(0.5)
 
@@ -120,24 +165,16 @@ def main() -> int:
             msg = _read_native_message()
             if msg is None:
                 break
-            sock = sock_box[0]
+            sock = _get_sock()
             if sock is None:
                 continue
             try:
                 sock.sendall((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
             except OSError:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                sock_box[0] = None
+                _close_sock(sock)
     finally:
         stop_evt.set()
-        if sock_box[0] is not None:
-            try:
-                sock_box[0].close()
-            except OSError:
-                pass
+        _close_sock()
     return 0
 
 

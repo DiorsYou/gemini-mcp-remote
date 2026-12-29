@@ -222,3 +222,233 @@ def test_pairing_code_burns_after_5_wrong_attempts(tmp_path: Path):
         assert ok is False
     ok, _ = store.consume_pairing_code(code)
     assert ok is False
+
+
+def test_redirect_uri_host_and_proxy_header_hardening():
+    from starlette.requests import Request
+    from pc_remote.auth import extract_host_name, has_proxy_headers, validate_redirect_uri
+
+    cfg = AppConfig()
+    assert validate_redirect_uri("https://oauth-redirect.googleusercontent.com/r/app", cfg) is True
+    assert validate_redirect_uri("https://evil.com\\@oauth-redirect.googleusercontent.com/cb", cfg) is False
+    assert validate_redirect_uri("https://user:pass@oauth-redirect.googleusercontent.com/cb", cfg) is False
+    assert validate_redirect_uri("https://oauth-redirect.googleusercontent.com/cb\r\nX-Injected: 1", cfg) is False
+    assert validate_redirect_uri("https://oauth-redirect.googleusercontent.com:99999/cb", cfg) is False
+    assert validate_redirect_uri("https://oauth-redirect.googleusercontent.com/" + "a" * 2100, cfg) is False
+
+    assert extract_host_name("127.0.0.1:18731") == "127.0.0.1"
+    assert extract_host_name("[::1]:18731") == "::1"
+    assert extract_host_name("[::1]") == "::1"
+    assert extract_host_name("[::1]junk") == ""
+    assert extract_host_name("127.0.0.1:abc") == ""
+    assert extract_host_name("::1") == ""
+
+    for hdr in (b"via", b"cdn-loop", b"cf-visitor", b"true-client-ip", b"x-forwarded-port"):
+        req = Request({"type": "http", "headers": [(hdr, b"1")], "method": "GET", "path": "/"})
+        assert has_proxy_headers(req) is True
+
+
+def test_token_endpoint_required_params_pkce_and_security_headers(tmp_path: Path):
+    app, _ = _make_app(tmp_path, access="read")
+    with TestClient(app, base_url="https://test.example.ts.net") as client:
+        redirect_uri = "https://oauth-redirect.googleusercontent.com/r/demo-app"
+        reg = client.post("/register", json={"client_name": "SecTest", "redirect_uris": [redirect_uri]})
+        assert reg.status_code == 201
+        client_id = reg.json()["client_id"]
+
+        # 无效 PKCE challenge 必须被拒绝且返回防点击劫持安全头
+        bad_auth = client.get(
+            "/authorize",
+            params={
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "response_type": "code",
+                "code_challenge": "too_short_challenge",
+                "code_challenge_method": "S256",
+            },
+        )
+        assert bad_auth.status_code == 400
+        assert bad_auth.headers["x-frame-options"] == "DENY"
+        assert "frame-ancestors 'none'" in bad_auth.headers["content-security-policy"]
+        assert bad_auth.headers["cache-control"] == "no-store"
+
+        verifier = "verifier_" + "v" * 40
+        challenge = pkce_s256_challenge(verifier)
+
+        def mint_code() -> str:
+            pair_code, _ = app.state.oauth_store.create_pairing_code()
+            page = client.get(
+                "/authorize",
+                params={
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                },
+            )
+            assert page.status_code == 200
+            assert page.headers["x-frame-options"] == "DENY"
+            assert page.headers["x-content-type-options"] == "nosniff"
+            assert page.headers["referrer-policy"] == "no-referrer"
+            csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', page.text).group(1)  # type: ignore[union-attr]
+            posted = client.post(
+                "/authorize",
+                data={
+                    "csrf_token": csrf,
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "pairing_code": pair_code,
+                },
+                follow_redirects=False,
+            )
+            assert posted.status_code == 302
+            return parse_qs(urlparse(posted.headers["location"]).query)["code"][0]
+
+        # 缺少 client_id 必须拒绝（400）
+        r_no_cid = client.post(
+            "/token",
+            data={"grant_type": "authorization_code", "code": mint_code(), "redirect_uri": redirect_uri, "code_verifier": verifier},
+        )
+        assert r_no_cid.status_code == 400
+        assert r_no_cid.headers["cache-control"] == "no-store"
+
+        # 缺少 redirect_uri 必须拒绝（400）
+        r_no_redir = client.post(
+            "/token",
+            data={"grant_type": "authorization_code", "code": mint_code(), "client_id": client_id, "code_verifier": verifier},
+        )
+        assert r_no_redir.status_code == 400
+
+        # 非 ASCII code_verifier 必须返回 400（绝不 500 UnicodeEncodeError）
+        r_unicode = client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": mint_code(),
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": "非ASCII" * 15,
+            },
+        )
+        assert r_unicode.status_code == 400
+        assert r_unicode.json()["error"] == "invalid_grant"
+
+        # 合法换取返回 no-store / no-cache
+        r_ok = client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": mint_code(),
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.headers["cache-control"] == "no-store"
+        assert r_ok.headers["pragma"] == "no-cache"
+
+
+def test_revoke_token_cleans_access_and_disk_restart_prevents_fork(tmp_path: Path):
+    from pc_remote.auth import OAuthStore
+    from pc_remote.security import AuditLogger
+
+    app, state = _make_app(tmp_path, access="read")
+    store1 = app.state.oauth_store
+    resource = "https://test.example.ts.net/mcp"
+
+    # 1. 撤销初始 refresh_token 必须连同配对 access_token 一起失效
+    p1 = store1.issue_token_pair(client_id="c1", scope="mcp", resource=resource)
+    assert store1.verify_access_token(p1["access_token"], resource).valid is True
+    assert store1.revoke_token(p1["refresh_token"]) is True
+    assert store1.verify_access_token(p1["access_token"], resource).valid is False
+
+    # 2. 轮换 R1 -> (A2, R2)，重启后宽限重放 R1 -> (A3, R3) 必须撤销旧 (A2, R2)，防止刷新链分叉
+    p2 = store1.issue_token_pair(client_id="c1", scope="mcp", resource=resource)
+    p3 = store1.rotate_refresh_token(p2["refresh_token"], "c1")
+    assert p3 is not None
+    store2 = OAuthStore(state, AuditLogger(state / "audit.jsonl"))
+    p4 = store2.rotate_refresh_token(p2["refresh_token"], "c1")
+    assert p4 is not None
+    assert store2.verify_access_token(p3["access_token"], resource).valid is False
+    assert store2.rotate_refresh_token(p3["refresh_token"], "c1") is None
+
+    # 3. 撤销新 R3 (p4) 必须连同 A3 (p4) 和宽限期旧 R1 (p2) 一并失效
+    assert store2.revoke_token(p4["refresh_token"]) is True
+    assert store2.verify_access_token(p4["access_token"], resource).valid is False
+    assert store2.rotate_refresh_token(p2["refresh_token"], "c1") is None
+
+
+def test_dcr_validation_active_eviction_protection_csrf_cap_and_rate_limit(tmp_path: Path):
+    from pc_remote.auth import MAX_CLIENTS, MAX_CSRF_TOKENS
+
+    app, _ = _make_app(tmp_path, access="read")
+    store = app.state.oauth_store
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/demo-app"
+
+    with TestClient(app, base_url="https://test.example.ts.net") as client:
+        # 非法类型 grant_types / auth_method / 过多 redirect_uris 必须返回 400（绝不 500）
+        assert client.post("/register", json={"redirect_uris": [redirect_uri], "grant_types": 123}).status_code == 400
+        assert client.post("/register", json={"redirect_uris": [redirect_uri], "response_types": ["token"]}).status_code == 400
+        assert client.post("/register", json={"redirect_uris": [redirect_uri], "token_endpoint_auth_method": "bad"}).status_code == 400
+        assert client.post("/register", json={"redirect_uris": [redirect_uri] * 9}).status_code == 400
+
+        # 注册一个活跃客户端并签发令牌，再填满并溢出 MAX_CLIENTS，活跃客户端绝不能被淘汰
+        active = store.register_client(
+            client_name="ActiveGemini",
+            redirect_uris=[redirect_uri],
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"],
+            token_endpoint_auth_method="none",
+        )
+        assert active is not None
+        store.issue_token_pair(client_id=active["client_id"], scope="mcp", resource="https://test.example.ts.net/mcp")
+        for i in range(MAX_CLIENTS + 10):
+            rec = store.register_client(
+                client_name=f"Idle-{i}",
+                redirect_uris=[redirect_uri],
+                grant_types=["authorization_code"],
+                response_types=["code"],
+                token_endpoint_auth_method="none",
+            )
+            assert rec is not None
+        assert store.get_client(active["client_id"]) is not None
+
+        # CSRF 表有上限保护，防止无限制膨胀
+        for i in range(MAX_CSRF_TOKENS + 15):
+            store.issue_csrf(f"binding-{i}")
+        with store._state_lock():
+            assert len(store._load()["csrf_tokens"]) <= MAX_CSRF_TOKENS
+
+        # /register 频率限制触发 429
+        statuses = [
+            client.post("/register", json={"redirect_uris": [redirect_uri]}).status_code
+            for _ in range(21)
+        ]
+        assert 429 in statuses
+
+
+def test_oauth_store_cross_process_lock_blocks_second_handle(tmp_path: Path):
+    import os
+    import pytest
+
+    app, _ = _make_app(tmp_path, access="read")
+    store = app.state.oauth_store
+
+    with store._state_lock():
+        with store._lock_path.open("a+b") as fh2:
+            if os.name == "nt":
+                import msvcrt
+
+                fh2.seek(0)
+                with pytest.raises(OSError):
+                    msvcrt.locking(fh2.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fh2.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

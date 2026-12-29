@@ -1,12 +1,20 @@
 # 密钥、令牌与运行时状态（严禁提交到任何仓库，包括私有仓库）
 state/
 config.toml
+*.local.toml
 tunnel.yml
 state-dir.txt
 com.pc_remote_mcp.browser.json
 cf-tunnel-token.txt
+oauth_state.json
+browser_bridge.json
+vscode_context.json
 *-token.txt
 *.token
+*.jsonl
+*.log
+*.log.*
+*.vsix
 *.pem
 *.key
 *.pfx

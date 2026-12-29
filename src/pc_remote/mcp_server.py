@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from contextlib import asynccontextmanager
@@ -13,7 +14,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from . import __version__
-from .auth import OAuthController, OAuthStore, has_proxy_headers, is_allowed_host_header
+from .auth import OAuthController, OAuthStore, is_allowed_host_header, is_local_only_request
 from .config import AppConfig, has_access
 from .local_ui import make_local_ui_handlers
 from .security import AuditLogger
@@ -21,6 +22,8 @@ from .tools import AppContext, ToolError, ToolRegistry, format_tool_result
 from .tools import browser_bridge, desktop_win, editor_context, files, git_tools, jobs, system, workspace
 
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MAX_MCP_BODY_BYTES = 4 * 1024 * 1024
+MAX_RPC_BATCH_SIZE = 32
 
 
 def build_context(config: AppConfig) -> AppContext:
@@ -125,11 +128,14 @@ async def _handle_rpc(msg: dict[str, Any], ctx: AppContext) -> tuple[dict[str, A
             return {"jsonrpc": "2.0", "id": req_id, "result": format_tool_result(payload)}, 200
 
         try:
-            raw_res = tool.handler(args, ctx)
-            if inspect.isawaitable(raw_res):
-                res = await raw_res
+            if inspect.iscoroutinefunction(tool.handler):
+                res = await tool.handler(args, ctx)
             else:
-                res = raw_res
+                raw_res = await asyncio.to_thread(tool.handler, args, ctx)
+                if inspect.isawaitable(raw_res):
+                    res = await raw_res
+                else:
+                    res = raw_res
             image_content = res.pop("_image_content", None) if isinstance(res, dict) else None
             if not isinstance(res, dict):
                 res = {"ok": True, "result": res}
@@ -151,6 +157,7 @@ async def _handle_rpc(msg: dict[str, Any], ctx: AppContext) -> tuple[dict[str, A
 
 def create_app(config: AppConfig, *, start_bridge: bool = True) -> Starlette:
     ctx = build_context(config)
+    ctx.extra["start_bridge"] = bool(start_bridge)
     store = OAuthStore(config.state_dir, ctx.audit)
     oauth = OAuthController(config, store)
 
@@ -167,8 +174,8 @@ def create_app(config: AppConfig, *, start_bridge: bool = True) -> Starlette:
                 await ctx.browser_bridge.stop()
 
     async def healthz(request: Request) -> Response:
-        if has_proxy_headers(request):
-            # 公网代理探活仅返回最简状态，避免暴露本机端口和令牌统计
+        if not is_local_only_request(request):
+            # 非本机回环/经由代理的探活仅返回最简状态，避免暴露本机端口和令牌统计
             return JSONResponse(
                 {
                     "ok": True,
@@ -221,12 +228,17 @@ def create_app(config: AppConfig, *, start_bridge: bool = True) -> Starlette:
         if request.method == "GET":
             return Response("Streamable HTTP stateless endpoint: use POST", status_code=405)
 
+        raw_body = await request.body()
+        if len(raw_body) > MAX_MCP_BODY_BYTES:
+            return _rpc_error(None, -32600, "Request body too large", status_code=413)
         try:
-            body = await request.json()
+            body = json.loads(raw_body)
         except Exception:
             return _rpc_error(None, -32700, "Parse error", status_code=400)
 
         if isinstance(body, list):
+            if len(body) > MAX_RPC_BATCH_SIZE:
+                return _rpc_error(None, -32600, "Batch too large", status_code=400)
             replies = []
             for item in body:
                 if isinstance(item, dict):
@@ -246,7 +258,7 @@ def create_app(config: AppConfig, *, start_bridge: bool = True) -> Starlette:
         return JSONResponse(res, status_code=status)
 
     routes = [
-        Route("/healthz", healthz, methods=["GET"]),
+        Route("/healthz", _check_host(healthz), methods=["GET"]),
         Route("/ui", ui_page, methods=["GET"]),
         Route("/api/local/status", local_status, methods=["GET"]),
         Route("/api/local/pause", local_pause, methods=["POST"]),

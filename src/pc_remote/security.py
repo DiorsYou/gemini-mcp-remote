@@ -17,6 +17,11 @@ from typing import Any
 from .config import is_path_within
 
 _PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_WIN_RESERVED_NAMES: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -85,14 +90,42 @@ def read_json_or_default(target: Path, default: Any) -> Any:
         return default
 
 
+def _validate_path_segments(segments: list[str]) -> None:
+    """拦截 Windows 保留设备名、NTFS 备用数据流（:）及尾部点/空白等绕过手段。"""
+    for seg in segments:
+        if not seg or seg in (".", ".."):
+            continue
+        if ":" in seg:
+            raise PermissionError(f"非法路径成分（禁止包含冒号/NTFS 数据流）：{seg}")
+        if seg.endswith(".") or seg != seg.rstrip(" \t"):
+            raise PermissionError(f"非法路径成分（禁止尾部点或空白）：{seg}")
+        stem = seg.split(".", 1)[0].strip().lower()
+        if stem in _WIN_RESERVED_NAMES:
+            raise PermissionError(f"禁止访问 Windows 保留设备名：{seg}")
+
+
 def is_sensitive_relpath(rel_path: str, denied_globs: list[str]) -> bool:
-    """按文件名和标准化相对路径检查是否命中敏感文件规则。"""
-    norm = rel_path.replace("\\", "/").lower()
-    name = norm.rsplit("/", 1)[-1]
+    """按文件名、路径各分段和标准化相对路径检查是否命中敏感文件规则。"""
+    norm = rel_path.replace("\\", "/").strip("/").lower()
+    if not norm or norm == ".":
+        return False
+    raw_parts = [p for p in norm.split("/") if p and p != "."]
+    candidates: list[str] = [norm]
+    cleaned_parts: list[str] = []
+    for part in raw_parts:
+        candidates.append(part)
+        base_part = part.split(":", 1)[0].rstrip(". ")
+        if base_part and base_part != part:
+            candidates.append(base_part)
+        cleaned_parts.append(base_part or part)
+    cleaned_norm = "/".join(cleaned_parts)
+    if cleaned_norm != norm:
+        candidates.append(cleaned_norm)
     for pattern in denied_globs:
         pat = pattern.lower()
-        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(norm, pat):
-            return True
+        for cand in candidates:
+            if fnmatch.fnmatch(cand, pat):
+                return True
     return False
 
 
@@ -105,12 +138,41 @@ def safe_resolve_in_workspace(
 ) -> tuple[Path, str]:
     """解析目标路径并强制限制在 workspace_root 内部（防 .. 穿越与符号链接逃逸）。"""
     root = workspace_root.resolve()
-    raw = (rel_or_abs or ".").strip()
+    raw_in = rel_or_abs or "."
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_in):
+        raise PermissionError("非法路径：包含控制字符")
+    raw = raw_in.strip() or "."
+
+    # 在调用 .resolve() 之前先拦截 Windows 设备前缀与远程 UNC 路径，防止触发外联 SMB/NTLM 泄露
+    if raw.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+        raise PermissionError(f"拒绝访问设备或扩展前缀路径：{raw}")
+    if raw.startswith(("\\\\", "//")):
+        root_str = str(root)
+        if not root_str.startswith("\\\\") or Path(raw).anchor.lower() != root.anchor.lower():
+            raise PermissionError(f"拒绝访问工作区外的 UNC 路径：{raw}")
+
     candidate = Path(raw)
+    if candidate.drive and not candidate.is_absolute():
+        raise PermissionError(f"拒绝访问盘符相对路径：{raw}")
+
+    if not candidate.is_absolute():
+        _validate_path_segments(raw.replace("\\", "/").split("/"))
+    else:
+        raw_after_anchor = raw[len(candidate.anchor) :] if candidate.anchor else raw
+        raw_parts = [p for p in raw_after_anchor.replace("\\", "/").split("/") if p]
+        root_parts_count = max(0, len(root.parts) - (1 if root.anchor else 0))
+        _validate_path_segments(raw_parts[root_parts_count:])
+        # 无论是否位于 root 内，绝不允许任何非盘符位置出现冒号（NTFS ADS）
+        for seg in raw_parts:
+            if ":" in seg:
+                raise PermissionError(f"非法路径成分（禁止包含冒号/NTFS 数据流）：{seg}")
+
     target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
     if not is_path_within(target, root):
         raise PermissionError(f"路径越界：目标不在工作区 {root} 内")
     rel = target.relative_to(root).as_posix()
+    if rel != ".":
+        _validate_path_segments(rel.split("/"))
     if not allow_sensitive and denied_globs and rel != "." and is_sensitive_relpath(rel, denied_globs):
         raise PermissionError(f"敏感文件拦截：{rel} 命中 denied_globs 规则，默认禁止读写")
     return target, rel
