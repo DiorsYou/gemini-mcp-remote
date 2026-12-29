@@ -29,14 +29,39 @@ if ($CreateShortcut) {
     $desktop = [Environment]::GetFolderPath('Desktop')
     $shortcutPath = Join-Path $desktop "$ShortcutName.lnk"
     $selfScript = $MyInvocation.MyCommand.Path
+
+    # 解析底层原生 pythonw.exe（绕开 .venv\Scripts\pythonw.exe 垫片的 Job Object，否则子进程拉起 Chrome/Edge 会触发 0x80000003 沙箱崩溃）
+    $realPyw = $null
+    $venvPy = Join-Path $Root '.venv\Scripts\python.exe'
+    if (Test-Path -LiteralPath $venvPy -PathType Leaf) {
+        try {
+            $cand = (& $venvPy -c "import sys, pathlib; p = pathlib.Path(sys.base_prefix) / 'pythonw.exe'; print(p if p.is_file() else '')" 2>$null | Out-String).Trim()
+            if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+                $realPyw = $cand
+            }
+        } catch {}
+    }
+    if (-not $realPyw) {
+        $sysPyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue
+        if ($sysPyw -and $sysPyw.Source -and ($sysPyw.Source -notlike "$Root\.venv\*")) {
+            $realPyw = $sysPyw.Source
+        }
+    }
+
+    # 清理旧版本可能遗留的 launch-mcp-switch.vbs
+    $oldVbs = Join-Path $Root 'state\launch-mcp-switch.vbs'
+    if (Test-Path -LiteralPath $oldVbs) {
+        Remove-Item -LiteralPath $oldVbs -Force -ErrorAction SilentlyContinue
+    }
+
     $ws = New-Object -ComObject WScript.Shell
     $sc = $ws.CreateShortcut($shortcutPath)
-    if (Test-Path -LiteralPath $PywExe -PathType Leaf) {
+    if ($realPyw) {
         $psArgs = @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $selfScript)
         if ($Config) { $psArgs += @('-Config', $ConfigPath) }
         $pyList = ($psArgs | ForEach-Object { "'" + $_.Replace('\', '\\').Replace("'", "\'") + "'" }) -join ','
         $pyCode = "import subprocess; subprocess.Popen([$pyList], creationflags=0x08000000, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)"
-        $sc.TargetPath = $PywExe
+        $sc.TargetPath = $realPyw
         $sc.Arguments = "-c `"$pyCode`""
     } else {
         $argList = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$selfScript`""
@@ -49,6 +74,9 @@ if ($CreateShortcut) {
     $sc.IconLocation = "$env:SystemRoot\System32\imageres.dll,109"
     $sc.Save()
     Write-Host "已创建桌面快捷方式: $shortcutPath" -ForegroundColor Green
+    if ($realPyw) {
+        Write-Host "静默宿主: $realPyw" -ForegroundColor DarkGray
+    }
     return
 }
 
@@ -172,17 +200,24 @@ $sbStatus = {
         )
     })
 
-    $gwProc = @($procs | Where-Object { $_.CommandLine -like '*pc_remote._gateway_runner*' -or $_.CommandLine -like '*serve*' }).Count -gt 0
-    $tnRunner = @($procs | Where-Object { $_.CommandLine -like '*pc_remote._tunnel_runner*' }).Count -gt 0
-    $cfUp = @($procs | Where-Object { $_.Name -ieq 'cloudflared.exe' }).Count -gt 0
+    $gwProcs = @($procs | Where-Object { $_.CommandLine -like '*pc_remote._gateway_runner*' -or $_.CommandLine -like '*serve*' })
+    $tnProcs = @($procs | Where-Object { $_.CommandLine -like '*pc_remote._tunnel_runner*' })
+    $cfProcs = @($procs | Where-Object { $_.Name -ieq 'cloudflared.exe' })
+
+    $gwPids = @($gwProcs | Select-Object -ExpandProperty ProcessId)
+    $tnPids = @($tnProcs | Select-Object -ExpandProperty ProcessId)
+    $cfPids = @($cfProcs | Select-Object -ExpandProperty ProcessId)
 
     [pscustomobject]@{
-        GatewayOk     = $gwOpen
-        GatewayProc   = $gwProc
-        TunnelUp      = $cfUp
-        TunnelRunner  = $tnRunner
-        ProcCount     = $procs.Count
-        CheckedAt     = (Get-Date -Format 'HH:mm:ss')
+        GatewayOk        = $gwOpen
+        GatewayProc      = ($gwPids.Count -gt 0)
+        GatewayPids      = $gwPids
+        TunnelUp         = ($cfPids.Count -gt 0)
+        TunnelRunner     = ($tnPids.Count -gt 0)
+        TunnelRunnerPids = $tnPids
+        CloudflaredPids  = $cfPids
+        ProcCount        = $procs.Count
+        CheckedAt        = (Get-Date -Format 'HH:mm:ss')
     }
 }
 
@@ -209,12 +244,13 @@ $sbStart = {
         )
     })
 
-    $gwAlready = @($existing | Where-Object { $_.CommandLine -like '*pc_remote._gateway_runner*' -or $_.CommandLine -like '*serve*' }).Count -gt 0
-    $tnAlready = @($existing | Where-Object { $_.CommandLine -like '*pc_remote._tunnel_runner*' -or $_.Name -ieq 'cloudflared.exe' }).Count -gt 0
+    $gwExisting = @($existing | Where-Object { $_.CommandLine -like '*pc_remote._gateway_runner*' -or $_.CommandLine -like '*serve*' })
+    $tnExisting = @($existing | Where-Object { $_.CommandLine -like '*pc_remote._tunnel_runner*' -or $_.Name -ieq 'cloudflared.exe' })
 
     # 1. Start Gateway directly as a detached user-mode pythonw process (no Task Scheduler / UAC / AV trigger)
-    if ($gwAlready) {
-        $details.Add('网关进程已在运行，跳过重复启动。')
+    if ($gwExisting.Count -gt 0) {
+        $gwIds = ($gwExisting | Select-Object -ExpandProperty ProcessId) -join ','
+        $details.Add("网关进程已在运行 (PID=$gwIds)，跳过重复启动。")
     } else {
         $psiGw = New-Object System.Diagnostics.ProcessStartInfo
         $psiGw.FileName = $PywPath
@@ -232,8 +268,9 @@ $sbStart = {
     # 2. Start Cloudflare Tunnel directly if binary and token exist
     $hasTunnel = (Test-Path -LiteralPath $cfBin -PathType Leaf) -and (Test-Path -LiteralPath $tokenFile -PathType Leaf)
     if ($hasTunnel) {
-        if ($tnAlready) {
-            $details.Add('隧道进程已在运行，跳过重复启动。')
+        if ($tnExisting.Count -gt 0) {
+            $tnIds = ($tnExisting | Select-Object -ExpandProperty ProcessId) -join ','
+            $details.Add("隧道进程已在运行 (PID=$tnIds)，跳过重复启动。")
         } else {
             $psiTn = New-Object System.Diagnostics.ProcessStartInfo
             $psiTn.FileName = $PywPath
@@ -600,18 +637,48 @@ $btnGemini.Add_Click({
             return
         }
 
-        Start-Process -FilePath $targetExe -ArgumentList @('--new-window', '--app=https://gemini.google.com/app')
-        $lblStatusLine.Text = "已通过 $targetName 打开 Gemini 独立侧窗（如被遮挡请看任务栏 $targetName 图标）"
-        $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
-        Append-Log "已通过 $targetName 启动 Gemini 独立应用窗口（--new-window --app=...）：$targetExe"
+        $procName = if ($mode -eq 'chrome') { 'chrome' } else { 'msedge' }
+        $launched = Start-Process -FilePath $targetExe -ArgumentList @('--new-window', '--app=https://gemini.google.com/app') -PassThru
+        $launchPid = if ($launched) { $launched.Id } else { 0 }
+        $lblStatusLine.Text = "正在通过 $targetName 打开 Gemini 独立侧窗 (PID=$launchPid)..."
+        $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(40, 90, 180)
+        Append-Log "已通过 $targetName 启动 Gemini 独立应用窗口 (PID=$launchPid)：$targetExe"
 
+        $checkCtx = [pscustomobject]@{
+            Proc     = $launched
+            ProcName = $procName
+            Name     = $targetName
+            Pid      = $launchPid
+        }
         $focusTimer = New-Object System.Windows.Forms.Timer
-        $focusTimer.Interval = 900
+        $focusTimer.Interval = 1400
+        $focusTimer.Tag = $checkCtx
         $focusTimer.Add_Tick({
             param($s, $e)
+            $ctx = $s.Tag
             $s.Stop()
             $s.Dispose()
-            [void](Try-ActivateWindow 'Google Gemini')
+            try {
+                if ($ctx.Proc -and $ctx.Proc.HasExited -and $ctx.Proc.ExitCode -ne 0) {
+                    $hex = ('0x{0:X8}' -f ($ctx.Proc.ExitCode -band 0xFFFFFFFF))
+                    $lblStatusLine.Text = "$($ctx.Name) 侧窗异常退出 ($hex)，请重新生成快捷方式后重试"
+                    $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
+                    Append-Log "$($ctx.Name) 启动进程 (PID=$($ctx.Pid)) 异常退出，ExitCode=$($ctx.Proc.ExitCode) ($hex)。"
+                    return
+                }
+                $wins = @(Get-Process -Name $ctx.ProcName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+                $winPids = ($wins | Select-Object -ExpandProperty Id) -join ','
+                if ($wins.Count -gt 0) {
+                    [void](Try-ActivateWindow 'Google Gemini')
+                    $lblStatusLine.Text = "已通过 $($ctx.Name) 打开 Gemini 独立侧窗 (窗口 PID: $winPids)"
+                    $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
+                    Append-Log "$($ctx.Name) 独立应用窗口已就绪（窗口 PID: $winPids）。"
+                } else {
+                    $lblStatusLine.Text = "$($ctx.Name) 进程已启动 (PID=$($ctx.Pid))，暂未检测到可见窗口"
+                    $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(180, 90, 20)
+                    Append-Log "提示：$($ctx.Name) 已触发启动 (PID=$($ctx.Pid))，1.4s 内未检测到可见窗口，请检查任务栏或安全软件拦截记录。"
+                }
+            } catch {}
         })
         $focusTimer.Start()
     } catch {
@@ -751,22 +818,28 @@ function Apply-Status($st, [bool]$isManual) {
         }
         return
     }
+    $gwPidText = if ($st.GatewayPids -and $st.GatewayPids.Count -gt 0) { ' (PID: ' + ($st.GatewayPids -join ',') + ')' } else { '' }
     if ($st.GatewayOk) {
-        $lblGw.Text = "● 网关 (127.0.0.1:$listenPort)：运行中"
+        $lblGw.Text = "● 网关 (127.0.0.1:$listenPort)：运行中$gwPidText"
         $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(20, 130, 65)
     } elseif ($st.GatewayProc) {
-        $lblGw.Text = "◐ 网关 (127.0.0.1:$listenPort)：启动中..."
+        $lblGw.Text = "◐ 网关 (127.0.0.1:$listenPort)：启动中...$gwPidText"
         $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(190, 110, 20)
     } else {
         $lblGw.Text = "○ 网关 (127.0.0.1:$listenPort)：已停止"
         $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(165, 50, 50)
     }
 
+    $tnParts = New-Object System.Collections.Generic.List[string]
+    if ($st.CloudflaredPids -and $st.CloudflaredPids.Count -gt 0) { $tnParts.Add('cf: ' + ($st.CloudflaredPids -join ',')) }
+    if ($st.TunnelRunnerPids -and $st.TunnelRunnerPids.Count -gt 0) { $tnParts.Add('守护: ' + ($st.TunnelRunnerPids -join ',')) }
+    $tnPidText = if ($tnParts.Count -gt 0) { ' (' + ($tnParts -join ' | ') + ')' } else { '' }
+
     if ($st.TunnelUp) {
-        $lblTn.Text = '● 隧道 (cloudflared)：运行中'
+        $lblTn.Text = "● 隧道 (cloudflared)：运行中$tnPidText"
         $lblTn.ForeColor = [System.Drawing.Color]::FromArgb(20, 130, 65)
     } elseif ($st.TunnelRunner) {
-        $lblTn.Text = '◐ 隧道 (cloudflared)：连接/重连中...'
+        $lblTn.Text = "◐ 隧道 (cloudflared)：连接/重连中...$tnPidText"
         $lblTn.ForeColor = [System.Drawing.Color]::FromArgb(190, 110, 20)
     } else {
         $lblTn.Text = '○ 隧道 (cloudflared)：已停止'
@@ -777,8 +850,8 @@ function Apply-Status($st, [bool]$isManual) {
     $btnUi.Enabled = [bool]$st.GatewayOk
 
     if ($isManual) {
-        $gwLabel = if ($st.GatewayOk) { '运行中' } else { '已停止' }
-        $tnLabel = if ($st.TunnelUp) { '运行中' } else { '已停止' }
+        $gwLabel = if ($st.GatewayOk) { "运行中$gwPidText" } else { '已停止' }
+        $tnLabel = if ($st.TunnelUp) { "运行中$tnPidText" } else { '已停止' }
         $lblStatusLine.Text = "状态已刷新 ($($st.CheckedAt))：网关 $gwLabel / 隧道 $tnLabel"
         $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
         Append-Log "刷新状态：网关=$gwLabel，隧道=$tnLabel，后台进程数=$($st.ProcCount)"
