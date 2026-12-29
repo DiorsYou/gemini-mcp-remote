@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 A Windows remote MCP (Model Context Protocol) gateway built with Python (`uv`) and a Manifest V3 Chromium extension. Connect it to Google Gemini **Custom apps** over HTTPS to let Gemini inspect and edit local code, run detached background jobs, interact with explicitly authorized Edge/Chrome background tabs, and observe or operate non-foreground Windows UIA windows.
 
-> For a step-by-step Cloudflare Tunnel setup, troubleshooting notes (GTS root certificates, system proxy compatibility, Edge extension), and a 5-minute machine migration checklist, see [docs/SETUP_AND_MIGRATION.md](docs/SETUP_AND_MIGRATION.md) (Chinese).
+> **Status**: This is an early-stage experimental personal project, actively used and iterated on by the author without long-term or large-scale validation. Since it can access local files, commands, and desktop windows, please review the [Disclaimer](#disclaimer) below and start with `access_level = "read"`.
 
 ---
 
@@ -74,7 +74,7 @@ To uninstall the global CLI shim: `.\scripts\install-cli.ps1 -Uninstall`.
 
 Gemini Custom apps require a publicly reachable HTTPS endpoint.
 
-#### Option A: Cloudflare Named Tunnel (Recommended, Fixed Custom Domain)
+#### Option A: Cloudflare Named Tunnel (Fixed Custom Domain)
 1. Download official `cloudflared-windows-amd64.exe` from Cloudflare Releases and save it to `bin\cloudflared.exe`.
 2. In Cloudflare Zero Trust (**Networks → Tunnels**), create a tunnel and map a public hostname (e.g., `mcp.example.com`) to `http://127.0.0.1:18731` (leave Path empty and Access disabled).
 3. Save your tunnel token locally (stored in `state\cf-tunnel-token.txt`, excluded by `.gitignore`) and verify connectivity:
@@ -86,6 +86,8 @@ Gemini Custom apps require a publicly reachable HTTPS endpoint.
    .\scripts\start-tunnel-cloudflare.ps1 -Config .\tunnel.yml
    ```
 4. Set `public_url = "https://mcp.example.com"` in `config.toml` (no path, no trailing slash).
+
+For detailed Cloudflare Tunnel setup and Windows troubleshooting (such as root certificates and system proxy settings), see [docs/SETUP_AND_MIGRATION.md](docs/SETUP_AND_MIGRATION.md) (Chinese).
 
 #### Option B: Tailscale Funnel (Free Fixed Domain, No Custom Domain Needed)
 1. Install Tailscale (`winget install Tailscale.Tailscale`), sign in, and enable **MagicDNS** + **HTTPS / Funnel** in the Tailscale admin console.
@@ -113,7 +115,7 @@ Choose whichever mode fits your workflow:
   .\scripts\install-tasks.ps1 -Unregister
   ```
   Registers `PC Remote MCP Gateway` (and `PC Remote MCP Tunnel` when `bin\cloudflared.exe` + `state\cf-tunnel-token.txt` exist), writing timestamped logs to `state\gateway.log` and `state\tunnel.log`.
-- **Desktop GUI switch (recommended for on-demand start/stop):**
+- **Desktop GUI switch (on-demand start/stop):**
   ```powershell
   .\scripts\mcp-switch.ps1 -CreateShortcut
   ```
@@ -145,7 +147,7 @@ Choose whichever mode fits your workflow:
 
 ## Optional: VS Code Live Context Companion (`read` Access)
 
-Want to highlight code in VS Code and ask Gemini about it side-by-side (using your Gemini web subscription, zero API credits)?
+Syncs the active VS Code file, cursor position, selected code, and diagnostics to the local gateway for side-by-side coding and code walkthroughs with Gemini Web (uses your Gemini web subscription without a separate API key).
 
 1. Install the zero-dependency local VS Code companion extension (no Node/npm/vsce required):
    ```powershell
@@ -288,6 +290,14 @@ All tools expose accurate MCP `annotations` (`readOnlyHint`, `destructiveHint`, 
 - **Workspace & file guardrails**: `state_dir` cannot overlap with any workspace. Default `denied_globs` block `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*`, `id_ed25519*`, `credentials.json`, and `secrets.json`. File edits verify SHA-256 hashes before writing.
 - **Git hygiene**: `.gitignore` excludes `config.toml`, `state/`, `bin/`, `tunnel.yml`, `*-token.txt`, `.venv/`, and `demo-workspace/`. Never commit secrets or tokens even to a private repository.
 - **Prompt injection caution**: Treat web pages and desktop window content read via `browser_bg` and `desktop_observe` as untrusted input. Avoid exposing directories containing credentials or confidential source code, and review commands carefully when `access_level = "full"`.
+
+---
+
+## Disclaimer
+
+- This is an **early-stage experimental personal project**, developed primarily for personal daily use and ongoing iteration. It has **not** undergone long-term stability testing or formal security audits, and behaviors or configuration formats may change without notice.
+- Granting `write`, `project`, or `full` access allows the connected model to modify files in authorized workspaces, execute local commands, or interact with authorized browser tabs and desktop windows. Always restrict `[[workspaces]]` to non-sensitive directories, start with `read` access, and review tool actions carefully.
+- This software is provided **"AS IS"**, without warranty of any kind, under the [MIT License](LICENSE). You assume full responsibility for any data loss, unintended actions, security issues, or third-party account risks resulting from its use.
 
 ---
 

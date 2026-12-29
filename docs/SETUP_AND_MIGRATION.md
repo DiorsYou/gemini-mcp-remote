@@ -1,4 +1,4 @@
-# Cloudflare + Windows + Edge + Gemini 完整配置与换机迁移记录
+# Cloudflare Tunnel 部署与常见问题指南
 
 > 安全说明：本文档**不包含任何 Token、密钥或配对码**。Tunnel Token（`state/cf-tunnel-token.txt`）、OAuth 状态（`state/oauth_state.json`）与本机配置文件（`config.toml`）均已在 `.gitignore` 中排除，换机时按下方步骤重新填入即可。
 
@@ -21,7 +21,7 @@ Cloudflare 边缘节点（https://mcp.<你的域名>/mcp）
         └── Windows 非前台 UIA 操控 + Base64 JPEG 截图 + Toast 通知（desktop_* / notify_user）
 ```
 
-## 二、本次实测踩坑与已固化的解法
+## 二、常见问题与设计说明
 
 1. **为什么不用 Cloudflare Quick Tunnel（`trycloudflare.com`）？**
    - 免费临时地址每次重启变化，导致 OAuth 绑定失效；且共享出口 IP 或云厂商 ASN 网段极易触发 `status 429` 限流。
@@ -33,7 +33,7 @@ Cloudflare 边缘节点（https://mcp.<你的域名>/mcp）
      certutil -addstore -f root C:\Windows\Temp\roots.sst
      Remove-Item C:\Windows\Temp\roots.sst
      ```
-3. **`v2rayN` 等系统代理兼容**
+3. **Windows 系统代理兼容**
    - `_tunnel_runner.py` 与 `start-tunnel-token.ps1` 自动读取 Windows 注册表系统代理并豁免 `127.0.0.1,localhost,::1`，默认强制 `--protocol http2` 提高国内网络稳定性。若未来切到 TUN 模式，`127.0.0.1` 回环转发同样不受影响。
 4. **`pythonw.exe` 无黑框运行导致 `uvicorn` 崩溃**
    - Windows 下 `pythonw.exe` 的 `sys.stdout` / `sys.stderr` 为 `None`，会触发 `uvicorn` 日志颜色检测报错。
@@ -48,7 +48,7 @@ Cloudflare 边缘节点（https://mcp.<你的域名>/mcp）
    - `auth.py` 将 `ACCESS_TOKEN_TTL_SEC` 设为 **2 小时（`7200s`）** 降低高频刷新压力（撤权仍即时生效），并在 `rotate_refresh_token()` 引入 **5 分钟宽限期（`REFRESH_ROTATION_GRACE_SEC = 300`）**：隧道闪断丢包、Google 多节点并发刷新或网关短暂重启时重复提交旧 `refresh_token` 会幂等恢复而不再触发 `400 invalid_grant` 掉线，同时绝不向磁盘写入明文令牌且跨进程 `pc-remote revoke` 即时生效。
    - `_tunnel_runner.py` 与 `start-tunnel-token.ps1` 默认开启 `--edge-ip-version 4`（避免无公网 IPv6 网络上无效 IPv6 退避重试）与进程内退避自愈守护 + Windows Job Object 防止遗留孤儿进程；`gateway.log` 已开启本地时间戳并支持超限自动轮转。
 
-## 三、换新 PC 的 5 分钟复刻清单
+## 三、新机快速部署步骤
 
 假设新电脑是 Windows 10/11（推荐放到非 C 盘，例如 `D:\gemini-mcp-remote`）：
 

@@ -4,7 +4,7 @@
 
 基于 Python (`uv`) 与 Manifest V3 Chromium 扩展构建的 Windows 远程 MCP（Model Context Protocol）网关。通过 HTTPS 接入 Google Gemini **Custom apps（自定义应用）**，让 Gemini 在可控权限边界内读写本机代码、运行脱离请求的后台任务、静默操作已手动授权的 Edge / Chrome 后台标签页以及 Windows 非前台 UIA 窗口。
 
-> Cloudflare Tunnel 详细部署、踩坑记录（GTS 根证书修复、系统代理兼容、Edge 扩展）与 5 分钟换机清单，见 [docs/SETUP_AND_MIGRATION.md](docs/SETUP_AND_MIGRATION.md)。
+> **项目状态**：本项目为早期实验性个人工具，目前处于个人日常使用并持续迭代阶段，尚未经过长期或大规模稳定性验证。由于涉及本机文件读写与命令执行，使用前请先阅读文末[免责声明](#免责声明)并建议从 `access_level = "read"` 开始试用。
 
 ---
 
@@ -74,7 +74,7 @@ uv sync --extra dev
 
 Gemini Custom apps 要求 MCP 服务地址为公网可访问的 HTTPS 地址。
 
-#### 方案 A：Cloudflare Named Tunnel（推荐，自有域名永久固定）
+#### 方案 A：Cloudflare Named Tunnel（自有域名固定地址）
 1. 从 Cloudflare 官方 GitHub Releases 下载 `cloudflared-windows-amd64.exe`，放到 `bin\cloudflared.exe`。
 2. 登录 Cloudflare Zero Trust（**Networks → Tunnels**）创建隧道，将公开主机名（如 `mcp.example.com`）指向 `http://127.0.0.1:18731`（Path 留空、Access 保持关闭）。
 3. 运行一次下方脚本，粘贴页面生成的 Tunnel Token（自动隐藏输入并仅保存到被 `.gitignore` 排除的 `state\cf-tunnel-token.txt`）验证连通：
@@ -87,7 +87,9 @@ Gemini Custom apps 要求 MCP 服务地址为公网可访问的 HTTPS 地址。
    ```
 4. 在 `config.toml` 中将 `public_url` 设为 `"https://mcp.example.com"`（不带路径、不带末尾斜杠）。
 
-#### 方案 B：Tailscale Funnel（无域名推荐，免费固定域名）
+Cloudflare Tunnel 详细配置与 Windows 常见问题（如根证书与系统代理）见 [docs/SETUP_AND_MIGRATION.md](docs/SETUP_AND_MIGRATION.md)。
+
+#### 方案 B：Tailscale Funnel（无自有域名可用，免费固定域名）
 1. 安装 Tailscale（`winget install Tailscale.Tailscale`），登录账号并在管理后台开启 **MagicDNS** 与 **HTTPS / Funnel**。
 2. 启动穿透：
    ```powershell
@@ -145,7 +147,7 @@ Gemini Custom apps 要求 MCP 服务地址为公网可访问的 HTTPS 地址。
 
 ## 可选：安装 VS Code 实时上下文伴生扩展（`read` 权限即可用）
 
-想在 VS Code 里用鼠标框选一段代码、直接向右侧的 Gemini 网页窗口提问（100% 走网页订阅额度，零 API 费用）？
+将 VS Code 当前文件、光标行号、鼠标选中代码与报错同步到本地网关，配合分屏的 Gemini 网页窗口实现侧边栏式开发与代码讲解（仅使用 Gemini 网页订阅，无需单独配置 API 额度）。
 
 1. 运行一键安装脚本（零 Node/npm/vsce 依赖，自动打包 `.vsix` 并注册到 VS Code）：
    ```powershell
@@ -288,6 +290,14 @@ Gemini Custom apps 要求 MCP 服务地址为公网可访问的 HTTPS 地址。
 - **工作区与文件防护**：严禁 `state_dir` 与工作区相互包含；默认 `denied_globs` 屏蔽 `.env`、`.env.*`、`*.pem`、`*.key`、`*.pfx`、`*.p12`、`id_rsa*`、`id_ed25519*`、`credentials.json`、`secrets.json`；文件编辑前强制核验 SHA-256 哈希防止覆写并发修改。
 - **Git 忽略规则**：`.gitignore` 默认排除 `config.toml`、`state/`、`bin/`、`tunnel.yml`、`*-token.txt`、`.venv/` 与 `demo-workspace/`，切勿将任何令牌或密钥提交至仓库。
 - **提示词注入风险**：`browser_bg` 与 `desktop_observe` 读取的网页或窗口内容均属于不可信外部输入；避免共享存放密钥或机密代码的目录，在 `access_level = "full"` 下执行命令前请核对确认弹窗内容。
+
+---
+
+## 免责声明
+
+- 本项目为**早期实验性个人项目**，目前以作者个人日常自用与持续迭代为主，**尚未经过长期稳定性验证或专业安全审计**，功能细节与配置结构可能会随时调整。
+- 开启 `write`、`project` 或 `full` 权限后，所连接的 AI 可修改已授权工作区内的文件、执行本机命令或操作已授权的浏览器标签页与桌面窗口。请仅授权非敏感目录，建议首次使用先设为 `read` 权限，并在执行敏感操作前仔细核对。
+- 本软件按 [MIT License](LICENSE) 以**“现状（AS IS）”**提供，不作任何明示或暗示担保；使用本工具所产生的任何数据丢失、误操作、安全风险或第三方服务账号风险均由使用者自行承担。
 
 ---
 
