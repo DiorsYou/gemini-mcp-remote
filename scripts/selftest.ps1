@@ -10,23 +10,41 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (-not $Config) { $Config = Join-Path $root 'config.toml' }
 $exe = Join-Path $root '.venv\Scripts\pc-remote.exe'
 
+$listenPort = 18731
+$cfgPublicUrl = ''
+$hasConfig = Test-Path -LiteralPath $Config -PathType Leaf
+if ($hasConfig) {
+    $cfgText = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($cfgText -match '(?m)^\s*listen_port\s*=\s*(\d+)') {
+        $listenPort = [int]$Matches[1]
+    }
+    if ($cfgText -match '(?m)^\s*public_url\s*=\s*["'']([^"'']+)["'']') {
+        $cfgPublicUrl = $Matches[1].TrimEnd('/')
+    }
+}
+if (-not $PublicUrl -and $cfgPublicUrl -and $cfgPublicUrl -match '^https://') {
+    $PublicUrl = $cfgPublicUrl
+}
+
 Write-Host '=== 1. 本机能力自检 (pc-remote doctor) ===' -ForegroundColor Cyan
-if (Test-Path -LiteralPath $exe -PathType Leaf) {
-    & $exe doctor --config $Config
-} else {
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     Write-Warning "未找到 $exe，请先执行 uv sync --extra dev"
+} elseif (-not $hasConfig) {
+    Write-Warning "未找到配置文件 $Config，请先执行 pc-remote init --dir `"$root`""
+} else {
+    & $exe doctor --config $Config
 }
 
 Write-Host "`n=== 2. 网关本地健康检查 ===" -ForegroundColor Cyan
 try {
-    $health = Invoke-RestMethod 'http://127.0.0.1:18731/healthz' -TimeoutSec 5
+    $health = Invoke-RestMethod "http://127.0.0.1:$listenPort/healthz" -TimeoutSec 5
     $health | ConvertTo-Json -Depth 5
 } catch {
-    Write-Warning "127.0.0.1:18731 未响应（网关可能尚未启动）"
+    Write-Warning "127.0.0.1:$listenPort 未响应（网关可能尚未启动）"
 }
 
 if ($PublicUrl) {
@@ -63,9 +81,15 @@ if ($vsExt) {
 }
 
 Write-Host "`n=== 5. 后台进程与计划任务检查 ===" -ForegroundColor Cyan
-$cfBin = Join-Path $root 'bin\cloudflared.exe'
+$localCf = Join-Path $root 'bin\cloudflared.exe'
+$cfBin = if (Test-Path -LiteralPath $localCf -PathType Leaf) {
+    $localCf
+} else {
+    $foundCf = Get-Command cloudflared -ErrorAction SilentlyContinue
+    if ($foundCf) { $foundCf.Source } else { $null }
+}
 $procs = @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe' OR Name='cloudflared.exe' OR Name='pc-remote.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    ($_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
+    ($cfBin -and $_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
     ($_.CommandLine -like '*pc_remote._gateway_runner*') -or
     ($_.CommandLine -like '*pc_remote._tunnel_runner*') -or
     ($_.CommandLine -like '*pc_remote.cli*serve*') -or

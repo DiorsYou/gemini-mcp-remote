@@ -15,12 +15,19 @@ if (-not (Get-Command tailscale -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-$statusJson = tailscale status --json 2>$null
-if ($LASTEXITCODE -ne 0 -or -not $statusJson) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $statusJson = tailscale status --json 2>$null
+    $statusRc = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($statusRc -ne 0 -or -not $statusJson) {
     throw "Tailscale 尚未登录或服务未启动，请先打开 Tailscale 客户端并登录。"
 }
 $status = $statusJson | ConvertFrom-Json
-$dnsName = $status.Self.DNSName.TrimEnd('.')
+$dnsName = ([string]$status.Self.DNSName).TrimEnd('.')
 if (-not $dnsName) {
     throw "未获取到 MagicDNS 域名，请在 Tailscale 管理后台启用 MagicDNS 与 HTTPS / Funnel。"
 }
@@ -28,5 +35,8 @@ if (-not $dnsName) {
 Write-Host "即将把 https://$dnsName/ 转发到 http://127.0.0.1:$Port" -ForegroundColor Cyan
 Write-Host "请确保 config.toml 中的 public_url = `"https://$dnsName`"" -ForegroundColor Yellow
 tailscale funnel --bg $Port
+if ($LASTEXITCODE -ne 0) {
+    throw "tailscale funnel 启动失败（退出码 $LASTEXITCODE），请确认 Tailscale 管理后台已启用 HTTPS 与 Funnel。"
+}
 tailscale funnel status
 Write-Host "`nGemini 填写的 MCP 地址：https://$dnsName/mcp" -ForegroundColor Green

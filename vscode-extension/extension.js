@@ -45,7 +45,7 @@ function resolveContextFilePath(extensionPath) {
   const stateDirFile = path.join(extensionPath, 'state-dir.txt');
   try {
     if (fs.existsSync(stateDirFile)) {
-      const stateDir = fs.readFileSync(stateDirFile, 'utf8').trim();
+      const stateDir = fs.readFileSync(stateDirFile, 'utf8').replace(/^\uFEFF/, '').trim();
       if (stateDir) {
         return path.join(stateDir, CONTEXT_FILENAME);
       }
@@ -115,13 +115,17 @@ function collectDiagnostics(activeFsPath) {
     }
   };
 
+  const isWin = process.platform === 'win32';
+  const activeNorm = activeFsPath ? (isWin ? activeFsPath.toLowerCase() : activeFsPath) : null;
+
   if (activeFsPath && !isSensitivePath(activeFsPath)) {
     const activeUri = vscode.Uri.file(activeFsPath);
     pushFrom(activeUri, vscode.languages.getDiagnostics(activeUri));
   }
   if (result.length < MAX_DIAGNOSTICS) {
     for (const [uri, diags] of vscode.languages.getDiagnostics()) {
-      if (activeFsPath && uri.fsPath === activeFsPath) continue;
+      const uriNorm = isWin ? uri.fsPath.toLowerCase() : uri.fsPath;
+      if (activeNorm && uriNorm === activeNorm) continue;
       pushFrom(uri, diags);
       if (result.length >= MAX_DIAGNOSTICS) break;
     }
@@ -211,11 +215,14 @@ function writeJsonAtomic(targetPath, payload) {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const body = JSON.stringify(payload, null, 2);
-  const tmpPath = targetPath + '.tmp';
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.writeFileSync(tmpPath, body, 'utf8');
     fs.renameSync(tmpPath, targetPath);
   } catch (_) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (_) {}
     try {
       fs.writeFileSync(targetPath, body, 'utf8');
     } catch (_) {
@@ -276,10 +283,6 @@ function activate(context) {
   }
 
   async function copyEditorQuote() {
-    if (paused) {
-      paused = false;
-    }
-    flushNow();
     const editor = vscode.window.activeTextEditor;
     if (!editor || !editor.document || editor.document.uri.scheme !== 'file') {
       vscode.window.showWarningMessage('PC Remote MCP: 当前没有打开本地文件。');
@@ -289,6 +292,10 @@ function activate(context) {
       vscode.window.showWarningMessage('PC Remote MCP: 当前文件命中敏感文件规则，已阻止引用。');
       return;
     }
+    if (paused) {
+      paused = false;
+    }
+    flushNow();
 
     const rel = displayRelPath(editor.document.uri);
     const sel = editor.selection;
@@ -368,23 +375,51 @@ function activate(context) {
         3500
       );
     }),
-    vscode.window.onDidChangeActiveTextEditor(() => scheduleSync()),
-    vscode.window.onDidChangeTextEditorSelection(() => scheduleSync()),
-    vscode.workspace.onDidSaveTextDocument(() => scheduleSync()),
-    vscode.languages.onDidChangeDiagnostics(() => scheduleSync()),
+    vscode.window.onDidChangeWindowState((e) => {
+      if (e.focused) scheduleSync();
+    }),
+    vscode.window.onDidChangeActiveTextEditor(() => {
+      if (vscode.window.state.focused) scheduleSync();
+    }),
+    vscode.window.onDidChangeTextEditorSelection(() => {
+      if (vscode.window.state.focused) scheduleSync();
+    }),
+    vscode.workspace.onDidSaveTextDocument(() => {
+      if (vscode.window.state.focused) scheduleSync();
+    }),
+    vscode.languages.onDidChangeDiagnostics(() => {
+      if (vscode.window.state.focused) scheduleSync();
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('pcRemoteMcp')) {
         paused = !vscode.workspace.getConfiguration('pcRemoteMcp').get('enabled', true);
         flushNow();
       }
-    })
+    }),
+    {
+      dispose: () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      },
+    }
   );
 
   if (vscode.window.tabGroups && typeof vscode.window.tabGroups.onDidChangeTabs === 'function') {
-    context.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(() => scheduleSync()));
+    context.subscriptions.push(
+      vscode.window.tabGroups.onDidChangeTabs(() => {
+        if (vscode.window.state.focused) scheduleSync();
+      })
+    );
   }
 
-  flushNow();
+  const initTarget = resolveContextFilePath(context.extensionPath);
+  if (vscode.window.state.focused || !initTarget || !fs.existsSync(initTarget)) {
+    flushNow();
+  } else {
+    updateStatusBar();
+  }
 }
 
 function deactivate() {

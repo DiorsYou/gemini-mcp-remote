@@ -5,6 +5,7 @@ const allowedSites = new Map(); // origin -> windowId
 const agentPages = new Map();   // page_id -> { tabId, windowId, origin, documentId, url }
 let port = null;
 let statusMessage = "";
+let pendingApproval = null; // { origin, hostPattern, windowId, tabId, expiresAt }
 
 function assert(cond, reason) {
   if (!cond) throw new Error(reason);
@@ -19,6 +20,7 @@ function notify() {
 function stopAll(reason) {
   const prev = port;
   port = null;
+  pendingApproval = null;
   agentPages.clear();
   allowedSites.clear();
   statusMessage = reason;
@@ -42,6 +44,21 @@ chrome.windows.onRemoved.addListener((winId) => {
   }
   if (!allowedSites.size && port) stopAll("授权窗口已关闭");
   else notify();
+});
+chrome.permissions.onAdded.addListener((permissions) => {
+  const pending = pendingApproval;
+  if (!pending) return;
+  if (Date.now() > pending.expiresAt) {
+    pendingApproval = null;
+    return;
+  }
+  const origins = permissions?.origins || [];
+  if (!origins.includes(pending.hostPattern)) return;
+  pendingApproval = null;
+  approveOrigin(pending).catch((e) => {
+    statusMessage = String(e?.message || e);
+    notify();
+  });
 });
 chrome.permissions.onRemoved.addListener(() => stopAll("网站授权已撤销"));
 
@@ -90,7 +107,11 @@ async function approveOrigin(msg) {
         reply = { error: String(e?.message || e).slice(0, 512), unknown: Boolean(e?.unknown) };
       }
       if (port === channel) {
-        channel.postMessage({ id: req.id, ...reply });
+        try {
+          channel.postMessage({ id: req.id, ...reply });
+        } catch {
+          // Port may have disconnected concurrently before onDisconnect fired
+        }
       }
     });
   }
@@ -106,7 +127,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ sites: [], message: statusMessage });
     return;
   }
+  if (msg.kind === "prepare_allow") {
+    try {
+      const url = new URL(msg.origin);
+      assert(url.protocol === "https:" && url.origin === msg.origin, "仅支持 HTTPS 网站");
+      pendingApproval = {
+        origin: msg.origin,
+        hostPattern: `https://${url.hostname}/*`,
+        windowId: msg.windowId,
+        tabId: msg.tabId,
+        expiresAt: Date.now() + 60000,
+      };
+      sendResponse({});
+    } catch (e) {
+      sendResponse({ error: String(e?.message || e) });
+    }
+    return;
+  }
+  if (msg.kind === "cancel_prepare") {
+    if (pendingApproval && pendingApproval.origin === msg.origin) {
+      pendingApproval = null;
+    }
+    sendResponse({});
+    return;
+  }
   if (msg.kind === "allow") {
+    if (pendingApproval && pendingApproval.origin === msg.origin) {
+      pendingApproval = null;
+    }
     approveOrigin(msg).then(
       () => sendResponse({}),
       (e) => sendResponse({ error: String(e?.message || e) })
@@ -225,16 +273,39 @@ function runPageAction(expectedUrl, action, ref, text) {
       return "fill";
     }
     if (el.closest("a[download]")) return "";
-    if (el.matches("a[href]")) {
+    const anchor = el.closest("a[href]");
+    if (anchor) {
       try {
-        const link = new URL(el.href);
+        const link = new URL(anchor.href);
         if (link.origin !== location.origin || link.username || link.password || link.protocol !== "https:") return "";
       } catch {
         return "";
       }
     }
+    const form = el.form || el.closest("form");
+    if (form || el.hasAttribute("formaction")) {
+      const tag = el.localName;
+      const btnType = (el.getAttribute("type") || "").toLowerCase();
+      const isSubmitter =
+        (tag === "button" && btnType !== "button" && btnType !== "reset") ||
+        (tag === "input" && (btnType === "submit" || btnType === "image")) ||
+        el.hasAttribute("formaction");
+      if (isSubmitter) {
+        try {
+          const actionRaw = el.hasAttribute("formaction")
+            ? el.formAction
+            : (form?.getAttribute("action") || location.href);
+          const actionUrl = new URL(actionRaw, location.href);
+          if (actionUrl.origin !== location.origin || actionUrl.username || actionUrl.password || actionUrl.protocol !== "https:") {
+            return "";
+          }
+        } catch {
+          return "";
+        }
+      }
+    }
     const baseTarget = document.querySelector("base[target]")?.target;
-    if ([el.target, el.formTarget, el.closest("form")?.target, baseTarget].some((t) => t && t !== "_self")) {
+    if ([el.target, anchor?.target, el.formTarget, form?.target, baseTarget].some((t) => t && t !== "_self")) {
       return "";
     }
     return "click";
@@ -248,7 +319,9 @@ function runPageAction(expectedUrl, action, ref, text) {
       if (!op) continue;
       const token = crypto.randomUUID();
       const name = getLabel(el);
-      state.__pcRemoteRefs.set(token, { el, op, name, href: el.href, form: el.form?.action, time: Date.now() });
+      const anchorHref = el.closest("a[href]")?.href;
+      const formAction = el.hasAttribute("formaction") ? el.formAction : el.form?.action;
+      state.__pcRemoteRefs.set(token, { el, op, name, href: anchorHref, form: formAction, time: Date.now() });
       controls.push({ ref: token, action: op, name, role: el.getAttribute("role") || el.localName });
       if (controls.length >= 120) break;
     }
@@ -267,8 +340,8 @@ function runPageAction(expectedUrl, action, ref, text) {
     entry.op !== action ||
     classify(entry.el) !== action ||
     entry.name !== getLabel(entry.el) ||
-    entry.el.href !== entry.href ||
-    entry.el.form?.action !== entry.form
+    entry.el.closest("a[href]")?.href !== entry.href ||
+    (entry.el.hasAttribute("formaction") ? entry.el.formAction : entry.el.form?.action) !== entry.form
   ) {
     return { error: "控件 ref 已过期或页面已变化，请重新 read。" };
   }

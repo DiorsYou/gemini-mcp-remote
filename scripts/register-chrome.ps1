@@ -12,13 +12,16 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $hostName = 'com.pc_remote_mcp.browser'
+$chromeKey = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName"
+$edgeKey = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName"
 $regKeys = @()
-if ($Browser -in @('Chrome', 'Both')) { $regKeys += "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName" }
-if ($Browser -in @('Edge', 'Both'))   { $regKeys += "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName" }
+if ($Browser -in @('Chrome', 'Both')) { $regKeys += $chromeKey }
+if ($Browser -in @('Edge', 'Both'))   { $regKeys += $edgeKey }
 
 $manifestPath = Join-Path $root "$hostName.json"
+$stateDirMarker = Join-Path $root 'state-dir.txt'
 $launcher = Join-Path $PSScriptRoot 'native-host.cmd'
 
 if ($Unregister) {
@@ -28,9 +31,14 @@ if ($Unregister) {
             Write-Host "已移除注册表项: $regKey"
         }
     }
-    if ($Browser -eq 'Both' -and (Test-Path -LiteralPath $manifestPath)) {
+    $anyRemaining = (Test-Path -LiteralPath $chromeKey) -or (Test-Path -LiteralPath $edgeKey)
+    if (($Browser -eq 'Both' -or -not $anyRemaining) -and (Test-Path -LiteralPath $manifestPath)) {
         Remove-Item -LiteralPath $manifestPath -Force
         Write-Host "已删除清单: $manifestPath"
+    }
+    if (($Browser -eq 'Both' -or -not $anyRemaining) -and (Test-Path -LiteralPath $stateDirMarker)) {
+        Remove-Item -LiteralPath $stateDirMarker -Force
+        Write-Host "已删除状态目录标记: $stateDirMarker"
     }
     return
 }
@@ -43,8 +51,11 @@ if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
 }
 
 if ($StateDir) {
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
     $resolvedState = (Resolve-Path -LiteralPath $StateDir).Path
-    [IO.File]::WriteAllText((Join-Path $root 'state-dir.txt'), $resolvedState, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($stateDirMarker, $resolvedState, [Text.UTF8Encoding]::new($false))
+} elseif (Test-Path -LiteralPath $stateDirMarker -PathType Leaf) {
+    Remove-Item -LiteralPath $stateDirMarker -Force
 }
 
 $manifest = [ordered]@{

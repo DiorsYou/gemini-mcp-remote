@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $localCf = Join-Path $root 'bin\cloudflared.exe'
 $cfPath = if (Test-Path -LiteralPath $localCf -PathType Leaf) {
     $localCf
@@ -33,7 +33,19 @@ if ($ResetToken -and (Test-Path -LiteralPath $tokenFile)) {
 
 $token = $null
 if (Test-Path -LiteralPath $tokenFile -PathType Leaf) {
-    $token = (Get-Content -LiteralPath $tokenFile -Raw).Trim()
+    $rawBytes = [IO.File]::ReadAllBytes($tokenFile)
+    $hasBom = ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)
+    $rawTok = [Text.Encoding]::UTF8.GetString($rawBytes)
+    if ($hasBom -and $rawTok.Length -gt 0 -and $rawTok[0] -eq [char]0xFEFF) {
+        $rawTok = $rawTok.Substring(1)
+    }
+    if ($rawTok) {
+        $token = $rawTok.Trim()
+        if ($hasBom -and $token) {
+            # cloudflared --token-file 会拒绝带 UTF-8 BOM 的文件，自动重写为无 BOM UTF-8
+            [IO.File]::WriteAllText($tokenFile, $token, [Text.UTF8Encoding]::new($false))
+        }
+    }
 }
 
 if (-not $token) {
@@ -45,7 +57,7 @@ if (-not $token) {
     } finally {
         [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
     }
-    if ($raw -match 'eyJ[A-Za-z0-9._\-]+=*') {
+    if ($raw -match 'eyJ[A-Za-z0-9+/._\-]+=*') {
         $token = $Matches[0]
     } else {
         throw "未识别到 eyJ... 开头的有效 Token，请重新复制再试。"
@@ -54,24 +66,70 @@ if (-not $token) {
     Write-Host "已保存到本机：$tokenFile（切勿分享此文件，以后重跑不用再粘）" -ForegroundColor Green
 }
 
-if ($NoProxy) {
-    Remove-Item Env:HTTPS_PROXY, Env:HTTP_PROXY, Env:ALL_PROXY -ErrorAction SilentlyContinue
-    Write-Host "已按 -NoProxy 直连 Cloudflare 边缘节点" -ForegroundColor DarkGray
-} else {
+function Resolve-WindowsSystemProxy {
     $inet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
-    if ($inet -and $inet.ProxyEnable -eq 1 -and $inet.ProxyServer -and -not $env:HTTPS_PROXY) {
-        $psrv = [string]$inet.ProxyServer
-        if ($psrv -notmatch '://') { $psrv = "http://$psrv" }
-        $env:HTTPS_PROXY = $psrv
-        $env:HTTP_PROXY = $psrv
-        $env:NO_PROXY = '127.0.0.1,localhost,::1'
-        Write-Host "已自动继承系统代理 ($psrv)，并豁免 127.0.0.1/localhost" -ForegroundColor DarkGray
+    if (-not $inet -or $inet.ProxyEnable -ne 1 -or -not $inet.ProxyServer) { return $null }
+    $rawProxy = ([string]$inet.ProxyServer).Trim()
+    if (-not $rawProxy) { return $null }
+    $chosen = $null
+    if ($rawProxy -match '=|;') {
+        $map = @{}
+        foreach ($part in ($rawProxy -split ';')) {
+            $item = $part.Trim()
+            if ($item -match '^([a-zA-Z0-9]+)=(.+)$') {
+                $map[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim()
+            }
+        }
+        if ($map.ContainsKey('https')) {
+            $chosen = $map['https']
+        } elseif ($map.ContainsKey('http')) {
+            $chosen = $map['http']
+        } elseif ($map.ContainsKey('socks')) {
+            $chosen = $map['socks']
+            if ($chosen -notmatch '://') { $chosen = "socks5://$chosen" }
+        }
+    } else {
+        $chosen = $rawProxy
     }
+    if (-not $chosen) { return $null }
+    if ($chosen -notmatch '://') { $chosen = "http://$chosen" }
+    return $chosen
 }
 
-$cfArgs = @('tunnel', '--no-autoupdate')
-if ($Protocol -ne 'auto') { $cfArgs += @('--protocol', $Protocol) }
-$cfArgs += @('--edge-ip-version', $EdgeIpVersion, '--grace-period', '10s', 'run', '--token', $token)
+$savedProxyEnv = @{
+    HTTPS_PROXY = $env:HTTPS_PROXY
+    HTTP_PROXY  = $env:HTTP_PROXY
+    ALL_PROXY   = $env:ALL_PROXY
+    NO_PROXY    = $env:NO_PROXY
+}
 
-Write-Host "正在启动 Cloudflare 固定隧道 (protocol=$Protocol, edge-ip-version=$EdgeIpVersion)... 按 Ctrl+C 停止。" -ForegroundColor Cyan
-& $cfPath @cfArgs
+try {
+    if ($NoProxy) {
+        Remove-Item Env:HTTPS_PROXY, Env:HTTP_PROXY, Env:ALL_PROXY -ErrorAction SilentlyContinue
+        Write-Host "已按 -NoProxy 直连 Cloudflare 边缘节点" -ForegroundColor DarkGray
+    } elseif (-not $env:HTTPS_PROXY) {
+        $psrv = Resolve-WindowsSystemProxy
+        if ($psrv) {
+            $env:HTTPS_PROXY = $psrv
+            $env:HTTP_PROXY = $psrv
+            $env:NO_PROXY = '127.0.0.1,localhost,::1'
+            Write-Host "已自动继承系统代理 ($psrv)，并豁免 127.0.0.1/localhost" -ForegroundColor DarkGray
+        }
+    }
+
+    $cfArgs = @('tunnel', '--no-autoupdate')
+    if ($Protocol -ne 'auto') { $cfArgs += @('--protocol', $Protocol) }
+    $cfArgs += @('--edge-ip-version', $EdgeIpVersion, '--grace-period', '10s', 'run', '--token-file', $tokenFile)
+
+    Write-Host "正在启动 Cloudflare 固定隧道 (protocol=$Protocol, edge-ip-version=$EdgeIpVersion)... 按 Ctrl+C 停止。" -ForegroundColor Cyan
+    & $cfPath @cfArgs
+} finally {
+    foreach ($k in $savedProxyEnv.Keys) {
+        $v = $savedProxyEnv[$k]
+        if ($null -eq $v) {
+            Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue
+        } else {
+            Set-Item -LiteralPath "Env:$k" -Value $v
+        }
+    }
+}

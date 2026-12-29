@@ -9,7 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $localCf = Join-Path $root 'bin\cloudflared.exe'
 $cfPath = if (Test-Path -LiteralPath $localCf -PathType Leaf) {
     $localCf

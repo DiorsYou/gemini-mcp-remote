@@ -15,7 +15,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $binDir = Join-Path $root 'bin'
 $shimPath = Join-Path $binDir 'pc-remote.cmd'
 $exePath = Join-Path $root '.venv\Scripts\pc-remote.exe'
@@ -32,32 +32,12 @@ function Normalize-PathEntry {
 
 function Broadcast-EnvironmentChange {
     try {
-        if (-not ('PcRemoteNative.EnvBroadcast' -as [type])) {
-            Add-Type -Namespace 'PcRemoteNative' -Name 'EnvBroadcast' -MemberDefinition @'
-[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
-public static extern System.IntPtr SendMessageTimeout(
-    System.IntPtr hWnd,
-    uint Msg,
-    System.UIntPtr wParam,
-    string lParam,
-    uint fuFlags,
-    uint uTimeout,
-    out System.UIntPtr lpdwResult
-);
-'@
-        }
-        $result = [System.UIntPtr]::Zero
-        [void][PcRemoteNative.EnvBroadcast]::SendMessageTimeout(
-            [System.IntPtr]0xFFFF,
-            0x001A,
-            [System.UIntPtr]::Zero,
-            'Environment',
-            0x0002,
-            1000,
-            [ref]$result
-        )
+        # 通过 .NET 内置 Environment.SetEnvironmentVariable 触发 WM_SETTINGCHANGE 广播，
+        # 零动态编译（不调用 csc.exe / 不写 %TEMP%），同时保留 Path 原有的 REG_EXPAND_SZ 类型。
+        [Environment]::SetEnvironmentVariable('PC_REMOTE_ENV_REFRESH', '1', 'User')
+        [Environment]::SetEnvironmentVariable('PC_REMOTE_ENV_REFRESH', $null, 'User')
     } catch {
-        # 某些安全软件可能拦截动态 Add-Type 编译；注册表 PATH 已写入，新开终端仍正常生效
+        # 广播失败不影响注册表 PATH 写入，新开终端仍正常生效
     }
 }
 

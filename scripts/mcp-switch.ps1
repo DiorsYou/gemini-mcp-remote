@@ -17,8 +17,13 @@ param(
     [string]$ShortcutName = 'PC Remote MCP 开关'
 )
 
-$Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$ConfigPath = if ($Config) { $Config } else { Join-Path $Root 'config.toml' }
+$Root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$ConfigPath = if ($Config) {
+    if ([IO.Path]::IsPathRooted($Config)) { [IO.Path]::GetFullPath($Config) }
+    else { [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Config)) }
+} else {
+    Join-Path $Root 'config.toml'
+}
 $SelftestScript = Join-Path $Root 'scripts\selftest.ps1'
 $PcRemoteExe = Join-Path $Root '.venv\Scripts\pc-remote.exe'
 $PywExe = Join-Path $Root '.venv\Scripts\pythonw.exe'
@@ -130,8 +135,8 @@ function Get-ConfigSettings {
     $url = ''
     $port = 18731
     if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
-        $text = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
-        if ($text -match '(?m)^\s*public_url\s*=\s*"([^"]+)"') {
+        $text = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($text -match '(?m)^\s*public_url\s*=\s*["'']([^"'']+)["'']') {
             $url = $Matches[1].TrimEnd('/')
         }
         if ($text -match '(?m)^\s*listen_port\s*=\s*(\d+)') {
@@ -145,8 +150,9 @@ function Get-ConfigSettings {
 }
 
 $cfg = Get-ConfigSettings
-$publicUrl = $cfg.PublicUrl
-$listenPort = $cfg.Port
+$script:publicUrl = $cfg.PublicUrl
+$script:listenPort = $cfg.Port
+$script:focusTimers = New-Object System.Collections.Generic.List[object]
 
 # Background Runspace helpers (never block the WinForms UI thread)
 $script:statusTask = $null
@@ -170,29 +176,42 @@ function Start-BgTask([scriptblock]$Script, [hashtable]$Params) {
 
 function Dispose-BgTask($task) {
     if ($null -eq $task) { return }
-    try { $task.PS.Stop() } catch {}
-    try { $task.PS.Dispose() } catch {}
+    if ($task.Async.IsCompleted) {
+        try { $task.PS.Dispose() } catch {}
+    } else {
+        try { [void]$task.PS.BeginStop($null, $null) } catch {}
+    }
 }
 
 $sbStatus = {
     param([string]$RootDir, [int]$LauncherPid, [int]$Port)
     $gwOpen = $false
+    $tcp = $null
+    $iar = $null
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $iar = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
         if ($iar.AsyncWaitHandle.WaitOne(300, $false) -and $tcp.Connected) {
             $gwOpen = $true
         }
-        $tcp.Close()
     } catch {
         $gwOpen = $false
+    } finally {
+        if ($iar -and $iar.AsyncWaitHandle) { try { $iar.AsyncWaitHandle.Close() } catch {} }
+        if ($tcp) { try { $tcp.Close() } catch {} }
     }
 
-    $cfBin = Join-Path $RootDir 'bin\cloudflared.exe'
+    $localCf = Join-Path $RootDir 'bin\cloudflared.exe'
+    $cfBin = if (Test-Path -LiteralPath $localCf -PathType Leaf) {
+        $localCf
+    } else {
+        $foundCf = Get-Command cloudflared -ErrorAction SilentlyContinue
+        if ($foundCf) { $foundCf.Source } else { $null }
+    }
     $filter = "Name='pythonw.exe' OR Name='python.exe' OR Name='cloudflared.exe' OR Name='pc-remote.exe'"
     $procs = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object {
         ($_.ProcessId -ne $LauncherPid) -and (
-            ($_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
+            ($cfBin -and $_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
             ($_.CommandLine -like '*pc_remote._gateway_runner*') -or
             ($_.CommandLine -like '*pc_remote._tunnel_runner*') -or
             ($_.CommandLine -like '*pc_remote.cli*serve*') -or
@@ -204,8 +223,17 @@ $sbStatus = {
     $tnProcs = @($procs | Where-Object { $_.CommandLine -like '*pc_remote._tunnel_runner*' })
     $cfProcs = @($procs | Where-Object { $_.Name -ieq 'cloudflared.exe' })
 
-    $gwPids = @($gwProcs | Select-Object -ExpandProperty ProcessId)
-    $tnPids = @($tnProcs | Select-Object -ExpandProperty ProcessId)
+    # Deduplicate .venv\Scripts\pythonw.exe trampoline parent vs real pythonw.exe child PIDs
+    $gwParents = @($gwProcs | Select-Object -ExpandProperty ParentProcessId)
+    $gwLeaf = @($gwProcs | Where-Object { $_.ProcessId -notin $gwParents })
+    if ($gwLeaf.Count -eq 0) { $gwLeaf = $gwProcs }
+
+    $tnParents = @($tnProcs | Select-Object -ExpandProperty ParentProcessId)
+    $tnLeaf = @($tnProcs | Where-Object { $_.ProcessId -notin $tnParents })
+    if ($tnLeaf.Count -eq 0) { $tnLeaf = $tnProcs }
+
+    $gwPids = @($gwLeaf | Select-Object -ExpandProperty ProcessId)
+    $tnPids = @($tnLeaf | Select-Object -ExpandProperty ProcessId)
     $cfPids = @($cfProcs | Select-Object -ExpandProperty ProcessId)
 
     [pscustomobject]@{
@@ -216,7 +244,7 @@ $sbStatus = {
         TunnelRunner     = ($tnPids.Count -gt 0)
         TunnelRunnerPids = $tnPids
         CloudflaredPids  = $cfPids
-        ProcCount        = $procs.Count
+        ProcCount        = ($gwPids.Count + $tnPids.Count + $cfPids.Count)
         CheckedAt        = (Get-Date -Format 'HH:mm:ss')
     }
 }
@@ -231,12 +259,18 @@ $sbStart = {
         return [pscustomobject]@{ Ok = $false; Msg = "未找到配置文件: $CfgPath (请先运行 pc-remote init)" }
     }
 
-    $cfBin = Join-Path $RootDir 'bin\cloudflared.exe'
+    $localCf = Join-Path $RootDir 'bin\cloudflared.exe'
+    $cfBin = if (Test-Path -LiteralPath $localCf -PathType Leaf) {
+        $localCf
+    } else {
+        $foundCf = Get-Command cloudflared -ErrorAction SilentlyContinue
+        if ($foundCf) { $foundCf.Source } else { $null }
+    }
     $tokenFile = Join-Path $RootDir 'state\cf-tunnel-token.txt'
     $filter = "Name='pythonw.exe' OR Name='python.exe' OR Name='cloudflared.exe' OR Name='pc-remote.exe'"
     $existing = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object {
         ($_.ProcessId -ne $LauncherPid) -and (
-            ($_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
+            ($cfBin -and $_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
             ($_.CommandLine -like '*pc_remote._gateway_runner*') -or
             ($_.CommandLine -like '*pc_remote._tunnel_runner*') -or
             ($_.CommandLine -like '*pc_remote.cli*serve*') -or
@@ -266,7 +300,7 @@ $sbStart = {
     }
 
     # 2. Start Cloudflare Tunnel directly if binary and token exist
-    $hasTunnel = (Test-Path -LiteralPath $cfBin -PathType Leaf) -and (Test-Path -LiteralPath $tokenFile -PathType Leaf)
+    $hasTunnel = [bool]$cfBin -and (Test-Path -LiteralPath $tokenFile -PathType Leaf)
     if ($hasTunnel) {
         if ($tnExisting.Count -gt 0) {
             $tnIds = ($tnExisting | Select-Object -ExpandProperty ProcessId) -join ','
@@ -285,21 +319,25 @@ $sbStart = {
             }
         }
     } else {
-        $details.Add('未检测到 bin\cloudflared.exe 或 state\cf-tunnel-token.txt，仅启动了本地网关。')
+        $details.Add('未检测到 cloudflared.exe（bin\cloudflared.exe / PATH）或 state\cf-tunnel-token.txt，仅启动了本地网关。')
     }
 
     # 3. Wait up to 6s for local gateway port to come up
     $gwReady = $false
     for ($i = 0; $i -lt 15; $i++) {
         Start-Sleep -Milliseconds 400
+        $tcp = $null
+        $iar = $null
         try {
             $tcp = New-Object System.Net.Sockets.TcpClient
             $iar = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
             if ($iar.AsyncWaitHandle.WaitOne(250, $false) -and $tcp.Connected) {
                 $gwReady = $true
             }
-            $tcp.Close()
-        } catch {}
+        } catch {} finally {
+            if ($iar -and $iar.AsyncWaitHandle) { try { $iar.AsyncWaitHandle.Close() } catch {} }
+            if ($tcp) { try { $tcp.Close() } catch {} }
+        }
         if ($gwReady) { break }
     }
 
@@ -335,11 +373,17 @@ $sbStop = {
         }
     }
 
-    $cfBin = Join-Path $RootDir 'bin\cloudflared.exe'
+    $localCf = Join-Path $RootDir 'bin\cloudflared.exe'
+    $cfBin = if (Test-Path -LiteralPath $localCf -PathType Leaf) {
+        $localCf
+    } else {
+        $foundCf = Get-Command cloudflared -ErrorAction SilentlyContinue
+        if ($foundCf) { $foundCf.Source } else { $null }
+    }
     $filter = "Name='pythonw.exe' OR Name='python.exe' OR Name='cloudflared.exe' OR Name='pc-remote.exe'"
     $procs = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object {
         ($_.ProcessId -ne $LauncherPid) -and (
-            ($_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
+            ($cfBin -and $_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
             ($_.CommandLine -like '*pc_remote._gateway_runner*') -or
             ($_.CommandLine -like '*pc_remote._tunnel_runner*') -or
             ($_.CommandLine -like '*pc_remote.cli*serve*') -or
@@ -380,7 +424,7 @@ $lblTitle.Anchor = 'Top, Left, Right'
 $form.Controls.Add($lblTitle)
 
 $lblUrl = New-Object System.Windows.Forms.Label
-$lblUrl.Text = if ($publicUrl) { "端点: $publicUrl/mcp" } else { '端点: 未在 config.toml 配置 public_url' }
+$lblUrl.Text = if ($script:publicUrl) { "端点: $($script:publicUrl)/mcp" } else { '端点: 未在 config.toml 配置 public_url' }
 $lblUrl.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 114)
 $lblUrl.Location = New-Object System.Drawing.Point(22, 42)
 $lblUrl.Size = New-Object System.Drawing.Size(516, 20)
@@ -396,7 +440,7 @@ $panel.Anchor = 'Top, Left, Right'
 $form.Controls.Add($panel)
 
 $lblGw = New-Object System.Windows.Forms.Label
-$lblGw.Text = "○ 网关 (127.0.0.1:$listenPort)：检测中..."
+$lblGw.Text = "○ 网关 (127.0.0.1:$($script:listenPort))：检测中..."
 $lblGw.Location = New-Object System.Drawing.Point(14, 12)
 $lblGw.Size = New-Object System.Drawing.Size(470, 20)
 $lblGw.Anchor = 'Top, Left, Right'
@@ -467,7 +511,7 @@ $btnUi.Text = '打开 /ui'
 $btnUi.Dock = 'Fill'
 $btnUi.Margin = New-Object System.Windows.Forms.Padding(0, 0, 3, 0)
 $btnUi.Enabled = $false
-$btnUi.Add_Click({ Start-Process "http://127.0.0.1:$listenPort/ui" })
+$btnUi.Add_Click({ Start-Process "http://127.0.0.1:$($script:listenPort)/ui" })
 $tblTools.Controls.Add($btnUi, 0, 0)
 
 $PrefsPath = Join-Path $Root 'state\mcp-switch-prefs.json'
@@ -584,18 +628,6 @@ function Show-BrowserPickerDialog {
     return $script:pickedBrowser
 }
 
-function Set-SelectedBrowserMode([string]$Mode) {
-    $idx = [Array]::IndexOf($BrowserModes, $Mode)
-    if ($idx -lt 0) { $idx = 0 }
-    $script:suppressBrowserSave = $true
-    try {
-        if ($cmbBrowser) { $cmbBrowser.SelectedIndex = $idx }
-    } finally {
-        $script:suppressBrowserSave = $false
-    }
-    Save-BrowserPref $Mode
-}
-
 $btnGemini = New-Object System.Windows.Forms.Button
 $btnGemini.Text = 'Gemini 侧窗'
 $btnGemini.Dock = 'Fill'
@@ -653,12 +685,15 @@ $btnGemini.Add_Click({
         $focusTimer = New-Object System.Windows.Forms.Timer
         $focusTimer.Interval = 1400
         $focusTimer.Tag = $checkCtx
+        [void]$script:focusTimers.Add($focusTimer)
         $focusTimer.Add_Tick({
             param($s, $e)
             $ctx = $s.Tag
             $s.Stop()
+            [void]$script:focusTimers.Remove($s)
             $s.Dispose()
             try {
+                if ($script:closing) { return }
                 if ($ctx.Proc -and $ctx.Proc.HasExited -and $ctx.Proc.ExitCode -ne 0) {
                     $hex = ('0x{0:X8}' -f ($ctx.Proc.ExitCode -band 0xFFFFFFFF))
                     $lblStatusLine.Text = "$($ctx.Name) 侧窗异常退出 ($hex)，请重新生成快捷方式后重试"
@@ -678,7 +713,9 @@ $btnGemini.Add_Click({
                     $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(180, 90, 20)
                     Append-Log "提示：$($ctx.Name) 已触发启动 (PID=$($ctx.Pid))，1.4s 内未检测到可见窗口，请检查任务栏或安全软件拦截记录。"
                 }
-            } catch {}
+            } catch {} finally {
+                if ($ctx -and $ctx.Proc) { try { $ctx.Proc.Dispose() } catch {} }
+            }
         })
         $focusTimer.Start()
     } catch {
@@ -694,9 +731,23 @@ $btnPair.Text = '生成配对码'
 $btnPair.Dock = 'Fill'
 $btnPair.Margin = New-Object System.Windows.Forms.Padding(2, 0, 2, 0)
 $btnPair.Add_Click({
+    if (-not (Test-Path -LiteralPath $PcRemoteExe -PathType Leaf)) {
+        $lblStatusLine.Text = '未找到 pc-remote.exe（请先运行 uv sync --extra dev）'
+        $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
+        Append-Log "生成配对码失败：未找到 $PcRemoteExe，请先在仓库根目录运行 uv sync --extra dev。"
+        return
+    }
+    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+        $lblStatusLine.Text = '未找到配置文件（请先运行 pc-remote init）'
+        $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
+        Append-Log "生成配对码失败：未找到配置文件 $ConfigPath，请先运行 pc-remote init。"
+        return
+    }
+    $escExe = $PcRemoteExe.Replace("'", "''")
+    $escCfg = $ConfigPath.Replace("'", "''")
     Start-Process -FilePath 'powershell.exe' -ArgumentList @(
         '-NoExit', '-NoProfile', '-Command',
-        "& '$PcRemoteExe' pair --config '$ConfigPath'"
+        "& '$escExe' pair --config '$escCfg'"
     )
 })
 $tblTools.Controls.Add($btnPair, 2, 0)
@@ -711,7 +762,7 @@ $btnTest.Add_Click({
         '-File', "`"$SelftestScript`"",
         '-Config', "`"$ConfigPath`""
     )
-    if ($publicUrl) { $testArgs += @('-PublicUrl', "`"$publicUrl`"") }
+    if ($script:publicUrl) { $testArgs += @('-PublicUrl', "`"$($script:publicUrl)`"") }
     Start-Process -FilePath 'powershell.exe' -ArgumentList $testArgs
 })
 $tblTools.Controls.Add($btnTest, 3, 0)
@@ -810,6 +861,13 @@ $btnCopy.Add_Click({
     }
 })
 
+function Refresh-ConfigSettings {
+    $latest = Get-ConfigSettings
+    $script:publicUrl = $latest.PublicUrl
+    $script:listenPort = $latest.Port
+    $lblUrl.Text = if ($script:publicUrl) { "端点: $($script:publicUrl)/mcp" } else { '端点: 未在 config.toml 配置 public_url' }
+}
+
 function Apply-Status($st, [bool]$isManual) {
     if ($null -eq $st) {
         if ($isManual) {
@@ -820,13 +878,13 @@ function Apply-Status($st, [bool]$isManual) {
     }
     $gwPidText = if ($st.GatewayPids -and $st.GatewayPids.Count -gt 0) { ' (PID: ' + ($st.GatewayPids -join ',') + ')' } else { '' }
     if ($st.GatewayOk) {
-        $lblGw.Text = "● 网关 (127.0.0.1:$listenPort)：运行中$gwPidText"
+        $lblGw.Text = "● 网关 (127.0.0.1:$($script:listenPort))：运行中$gwPidText"
         $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(20, 130, 65)
     } elseif ($st.GatewayProc) {
-        $lblGw.Text = "◐ 网关 (127.0.0.1:$listenPort)：启动中...$gwPidText"
+        $lblGw.Text = "◐ 网关 (127.0.0.1:$($script:listenPort))：启动中...$gwPidText"
         $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(190, 110, 20)
     } else {
-        $lblGw.Text = "○ 网关 (127.0.0.1:$listenPort)：已停止"
+        $lblGw.Text = "○ 网关 (127.0.0.1:$($script:listenPort))：已停止"
         $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(165, 50, 50)
     }
 
@@ -874,6 +932,7 @@ function Trigger-StatusPoll([bool]$manual = $false) {
     $script:statusStartedAt = Get-Date
     $script:statusManual = $manual
     if ($manual) {
+        Refresh-ConfigSettings
         $btnRefresh.Enabled = $false
         $lblStatusLine.Text = '正在刷新状态...'
         $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(40, 90, 180)
@@ -881,12 +940,13 @@ function Trigger-StatusPoll([bool]$manual = $false) {
     $script:statusTask = Start-BgTask $sbStatus @{
         RootDir     = $Root
         LauncherPid = $PID
-        Port        = $listenPort
+        Port        = $script:listenPort
     }
 }
 
 $btnStart.Add_Click({
     if ($null -ne $script:actionTask) { return }
+    Refresh-ConfigSettings
     Set-Busy $true
     $script:actionName = '启动 MCP'
     $script:actionStartedAt = Get-Date
@@ -897,7 +957,7 @@ $btnStart.Add_Click({
         RootDir     = $Root
         CfgPath     = $ConfigPath
         PywPath     = $PywExe
-        Port        = $listenPort
+        Port        = $script:listenPort
         LauncherPid = $PID
     }
 })
@@ -1017,6 +1077,14 @@ $form.Add_Shown({
 $form.Add_FormClosing({
     $script:closing = $true
     $timer.Stop()
+    foreach ($ft in @($script:focusTimers)) {
+        try { $ft.Stop() } catch {}
+        try {
+            if ($ft.Tag -and $ft.Tag.Proc) { $ft.Tag.Proc.Dispose() }
+        } catch {}
+        try { $ft.Dispose() } catch {}
+    }
+    $script:focusTimers.Clear()
     Dispose-BgTask $script:statusTask
     Dispose-BgTask $script:actionTask
     $script:statusTask = $null

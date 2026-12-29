@@ -14,13 +14,23 @@ param(
 $ErrorActionPreference = 'Stop'
 $gatewayTask = 'PC Remote MCP Gateway'
 $tunnelTask = 'PC Remote MCP Tunnel'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (-not $Config) { $Config = Join-Path $root 'config.toml' }
 
 if ($Unregister) {
     foreach ($name in @($gatewayTask, $tunnelTask)) {
-        Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
-        Write-Host "已卸载计划任务: $name"
+        $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        if ($task) {
+            try {
+                if ($task.State -eq 'Running') {
+                    Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+                }
+            } catch {}
+            $task | Unregister-ScheduledTask -Confirm:$false
+            Write-Host "已卸载计划任务: $name" -ForegroundColor Green
+        } else {
+            Write-Host "未找到计划任务（已卸载或未注册）: $name" -ForegroundColor Yellow
+        }
     }
     return
 }
@@ -32,6 +42,7 @@ if (-not (Test-Path -LiteralPath $pyw -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) {
     throw "未找到配置文件: $Config"
 }
+$Config = (Resolve-Path -LiteralPath $Config).Path
 
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
@@ -47,14 +58,20 @@ Start-ScheduledTask -TaskName $gatewayTask
 Write-Host "已注册并启动: $gatewayTask（无黑框，每分钟检测保活，日志见 state\gateway.log）" -ForegroundColor Green
 
 $tokenFile = Join-Path $root 'state\cf-tunnel-token.txt'
-$cfExe = Join-Path $root 'bin\cloudflared.exe'
-if ((Test-Path -LiteralPath $tokenFile -PathType Leaf) -and (Test-Path -LiteralPath $cfExe -PathType Leaf)) {
+$localCf = Join-Path $root 'bin\cloudflared.exe'
+$cfExe = if (Test-Path -LiteralPath $localCf -PathType Leaf) {
+    $localCf
+} else {
+    $foundCf = Get-Command cloudflared -ErrorAction SilentlyContinue
+    if ($foundCf) { $foundCf.Source } else { $null }
+}
+if ((Test-Path -LiteralPath $tokenFile -PathType Leaf) -and $cfExe) {
     $tnAction = New-ScheduledTaskAction -Execute $pyw -Argument "-m pc_remote._tunnel_runner" -WorkingDirectory $root
     Register-ScheduledTask -TaskName $tunnelTask -Action $tnAction -Principal $principal -Trigger $triggers -Settings $settings -Description 'pc-remote-mcp Cloudflare 固定隧道静默自启（普通用户权限）' -Force | Out-Null
     Start-ScheduledTask -TaskName $tunnelTask
     Write-Host "已注册并启动: $tunnelTask（无黑框，自动继承系统代理，每分钟检测保活，日志见 state\tunnel.log）" -ForegroundColor Green
 } else {
-    Write-Host "未检测到 state\cf-tunnel-token.txt 或 bin\cloudflared.exe，仅注册了网关任务。" -ForegroundColor Yellow
+    Write-Host "未检测到 state\cf-tunnel-token.txt 或 cloudflared.exe（bin\cloudflared.exe / PATH），仅注册了网关任务。" -ForegroundColor Yellow
 }
 
 Get-ScheduledTask -TaskName @($gatewayTask, $tunnelTask) -ErrorAction SilentlyContinue | Select-Object TaskName, State

@@ -6,7 +6,7 @@
   若本机未找到 `code` CLI，则自动回退到 `%USERPROFILE%\.vscode\extensions\` 目录安装。
 .EXAMPLE
   .\scripts\install-vscode.ps1
-  .\scripts\install-vscode.ps1 -StateDir D:\gemini-mcp-remote\state
+  .\scripts\install-vscode.ps1 -StateDir C:\path\to\gemini-mcp-remote\state
   .\scripts\install-vscode.ps1 -Uninstall
 #>
 [CmdletBinding()]
@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $extSrc = Join-Path $root 'vscode-extension'
 $pkgPath = Join-Path $extSrc 'package.json'
 if (-not (Test-Path -LiteralPath $pkgPath -PathType Leaf)) {
@@ -34,6 +34,7 @@ $version = [string]$pkg.version
 $extId = "$publisher.$name"
 $folderName = "$extId-$version"
 
+$hasExplicitExtensionsDir = $PSBoundParameters.ContainsKey('ExtensionsDir') -and -not [string]::IsNullOrWhiteSpace($ExtensionsDir)
 if (-not $ExtensionsDir) {
     $ExtensionsDir = Join-Path $env:USERPROFILE '.vscode\extensions'
 }
@@ -45,7 +46,7 @@ function Find-CodeCli {
     $candidates = @(
         "$env:LOCALAPPDATA\Programs\Microsoft VS Code\bin\code.cmd",
         "$env:ProgramFiles\Microsoft VS Code\bin\code.cmd",
-        'D:\Microsoft VS Code\bin\code.cmd'
+        "${env:ProgramFiles(x86)}\Microsoft VS Code\bin\code.cmd"
     )
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
@@ -58,10 +59,14 @@ $codeCli = if ($NoCodeCli) { $null } else { Find-CodeCli }
 if ($Uninstall) {
     if ($codeCli) {
         Write-Host "正在通过 VS Code CLI 卸载扩展: $extId ..." -ForegroundColor Cyan
+        $uninstallArgs = @('--uninstall-extension', $extId)
+        if ($hasExplicitExtensionsDir) {
+            $uninstallArgs += @('--extensions-dir', $ExtensionsDir)
+        }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $codeCli --uninstall-extension $extId 2>&1 | Out-Host
+            & $codeCli @uninstallArgs 2>&1 | Out-Host
         } finally {
             $ErrorActionPreference = $prevEap
         }
@@ -94,13 +99,18 @@ if ($codeCli) {
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
 </Types>
 '@
+    $xmlName = [System.Security.SecurityElement]::Escape($name)
+    $xmlVersion = [System.Security.SecurityElement]::Escape($version)
+    $xmlPublisher = [System.Security.SecurityElement]::Escape($publisher)
+    $xmlDisplayName = [System.Security.SecurityElement]::Escape([string]$pkg.displayName)
+    $xmlDescription = [System.Security.SecurityElement]::Escape([string]$pkg.description)
     $vsixManifest = @"
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
   <Metadata>
-    <Identity Language="en-US" Id="$name" Version="$version" Publisher="$publisher"/>
-    <DisplayName>$($pkg.displayName)</DisplayName>
-    <Description xml:space="preserve">$($pkg.description)</Description>
+    <Identity Language="en-US" Id="$xmlName" Version="$xmlVersion" Publisher="$xmlPublisher"/>
+    <DisplayName>$xmlDisplayName</DisplayName>
+    <Description xml:space="preserve">$xmlDescription</Description>
     <Categories>Other</Categories>
   </Metadata>
   <Installation>
@@ -143,10 +153,14 @@ if ($codeCli) {
         }
 
         Write-Host "正在安装本地 VS Code 扩展 ($extId v$version)..." -ForegroundColor Cyan
+        $installArgs = @('--install-extension', $vsixPath, '--force')
+        if ($hasExplicitExtensionsDir) {
+            $installArgs += @('--extensions-dir', $ExtensionsDir)
+        }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $codeCli --install-extension $vsixPath --force 2>&1 | Out-Host
+            & $codeCli @installArgs 2>&1 | Out-Host
             $rc = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevEap

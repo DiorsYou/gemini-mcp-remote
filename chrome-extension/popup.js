@@ -23,14 +23,20 @@ async function init() {
   allowBtn.onclick = async () => {
     allowBtn.disabled = true;
     try {
-      const granted = await chrome.permissions.request({ origins: [`https://${url.hostname}/*`] });
-      if (!granted) throw new Error("未授予网站权限");
-      const reply = await chrome.runtime.sendMessage({
-        kind: "allow",
+      const payload = {
         origin: url.origin,
         windowId: tab.windowId,
         tabId: tab.id,
-      });
+      };
+      // Fire-and-forget BEFORE permissions.request() so we preserve the synchronous user gesture,
+      // while allowing worker.js to finish connecting via permissions.onAdded if Chrome/Edge closes this popup.
+      chrome.runtime.sendMessage({ kind: "prepare_allow", ...payload }).catch(() => {});
+      const granted = await chrome.permissions.request({ origins: [`https://${url.hostname}/*`] });
+      if (!granted) {
+        chrome.runtime.sendMessage({ kind: "cancel_prepare", origin: url.origin }).catch(() => {});
+        throw new Error("未授予网站权限");
+      }
+      const reply = await chrome.runtime.sendMessage({ kind: "allow", ...payload });
       if (reply?.error) throw new Error(reply.error);
       await refresh();
     } catch (e) {
@@ -42,10 +48,17 @@ async function init() {
 }
 
 stopBtn.onclick = async () => {
-  await chrome.runtime.sendMessage({ kind: "stop" });
-  const { origins } = await chrome.permissions.getAll();
-  if (origins?.length) await chrome.permissions.remove({ origins });
-  await refresh();
+  stopBtn.disabled = true;
+  try {
+    await chrome.runtime.sendMessage({ kind: "stop" });
+    const { origins } = await chrome.permissions.getAll();
+    if (origins?.length) await chrome.permissions.remove({ origins });
+    await refresh();
+  } catch (e) {
+    stateEl.textContent = e.message || String(e);
+  } finally {
+    stopBtn.disabled = false;
+  }
 };
 
 chrome.runtime.onMessage.addListener((m) => {
