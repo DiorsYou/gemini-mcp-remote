@@ -159,7 +159,7 @@ Syncs the active VS Code file, cursor position, selected code, and diagnostics t
    ```
 2. Reload VS Code (`Ctrl+Shift+P` → `Developer: Reload Window`). A subtle `MCP Sync` status bar item appears in the bottom-right corner (click to pause/resume anytime).
 3. Click **Gemini 侧窗** in the desktop switch (or launch `chrome.exe --app=https://gemini.google.com/app`) and dock it next to VS Code.
-4. **Just ask, or right-click to quote**: Highlight any code in VS Code and ask Gemini directly (context syncs automatically every 250ms), or right-click in the editor (**`MCP: 引用选中代码到 Gemini`** / **`MCP: 解释选中代码 / 查报错`**) or in the Explorer file tree (**`MCP: 引用此文件/目录到 Gemini`**) to copy a `@file:L1-L2` reference into the clipboard (`Ctrl+Alt+G` also works) and paste it into Gemini.
+4. **Just ask, or right-click to quote**: Highlight any code in VS Code and ask Gemini directly (context syncs automatically every 250ms), or right-click in the editor (**`MCP: 引用选中代码到 Gemini`**) or in the Explorer file tree (**`MCP: 引用此文件/目录到 Gemini`**) to copy a `@file:L1-L2` reference into the clipboard (`Ctrl+Alt+G` also works) and paste it into Gemini.
    - Purely local JSON sync (`state\vscode_context.json`), zero network or Cookie access;
    - Both the extension and gateway enforce `denied_globs` and authorized `[[workspaces]]` boundaries (files outside authorized workspaces are never exposed).
 

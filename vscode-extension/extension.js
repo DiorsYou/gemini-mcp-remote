@@ -275,7 +275,7 @@ function activate(context) {
     timer = setTimeout(flushNow, DEBOUNCE_MS);
   }
 
-  async function copyEditorQuote(mode) {
+  async function copyEditorQuote() {
     if (paused) {
       paused = false;
     }
@@ -303,15 +303,9 @@ function activate(context) {
       loc = `${rel}:L${sel.active.line + 1}`;
     }
 
-    let text;
-    if (mode === 'explain') {
-      text = hasSel
-        ? `请调用 vscode_get_context（可附带周边行与报错）查看我在 VS Code 中引用的 @${loc}，结合上下文给我讲透这段代码并排查潜在问题。`
-        : `请调用 vscode_get_context（可附带周边行与报错）查看我在 VS Code 中打开的 @${loc}，帮我分析当前光标附近的代码和报错。`;
-    } else {
-      // 简洁引用前缀，方便用户粘贴后自己接着打问题（类 Cursor @file:L1-L2 体验）
-      text = `[@${loc} | 请调用 vscode_get_context 读取我的 VS Code 选区] `;
-    }
+    // 简洁引用前缀，方便用户粘贴后自己接着打问题（类 Cursor @file:L1-L2 体验）
+    const targetDesc = hasSel ? '选区' : '光标位置';
+    const text = `[@${loc} | 请调用 vscode_get_context 读取我的 VS Code ${targetDesc}] `;
 
     await vscode.env.clipboard.writeText(text);
     vscode.window.setStatusBarMessage(
@@ -333,9 +327,7 @@ function activate(context) {
       flushNow();
       vscode.window.setStatusBarMessage('PC Remote MCP: 已立即同步编辑器上下文', 2000);
     }),
-    vscode.commands.registerCommand('pcRemoteMcp.quoteToGemini', () => copyEditorQuote('quote')),
-    vscode.commands.registerCommand('pcRemoteMcp.explainSelection', () => copyEditorQuote('explain')),
-    vscode.commands.registerCommand('pcRemoteMcp.copyPrompt', () => copyEditorQuote('explain')),
+    vscode.commands.registerCommand('pcRemoteMcp.quoteToGemini', () => copyEditorQuote()),
     vscode.commands.registerCommand('pcRemoteMcp.quoteResource', async (resourceUri, allSelectedUris) => {
       const rawList = Array.isArray(allSelectedUris) && allSelectedUris.length > 0
         ? allSelectedUris

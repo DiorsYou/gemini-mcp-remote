@@ -21,10 +21,6 @@
         "title": "MCP: 引用选中代码到 Gemini"
       },
       {
-        "command": "pcRemoteMcp.explainSelection",
-        "title": "MCP: 解释选中代码 / 查报错"
-      },
-      {
         "command": "pcRemoteMcp.quoteResource",
         "title": "MCP: 引用此文件/目录到 Gemini"
       },
@@ -35,10 +31,6 @@
       {
         "command": "pcRemoteMcp.syncNow",
         "title": "PC Remote MCP: Sync Editor Context Now"
-      },
-      {
-        "command": "pcRemoteMcp.copyPrompt",
-        "title": "PC Remote MCP: Copy Prompt for Current Selection"
       }
     ],
     "menus": {
@@ -46,10 +38,6 @@
         {
           "command": "pcRemoteMcp.quoteToGemini",
           "group": "1_modification@100"
-        },
-        {
-          "command": "pcRemoteMcp.explainSelection",
-          "group": "1_modification@101"
         }
       ],
       "explorer/context": [

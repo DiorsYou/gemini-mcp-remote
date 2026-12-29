@@ -159,7 +159,7 @@ Cloudflare Tunnel 详细配置与 Windows 常见问题（如根证书与系统�
    ```
 2. 重新加载 VS Code（`Ctrl+Shift+P` → `Developer: Reload Window`），右下角出现 `MCP Sync` 状态栏图标即生效（点击可随时暂停/恢复）。
 3. 在桌面开关点击 **「Gemini 侧窗」**（或直接运行 `chrome.exe --app=https://gemini.google.com/app`），把无地址栏的清爽 Gemini 独立窗口贴在 VS Code 右侧。
-4. **直接问，或右键一键引用**：在 VS Code 划选代码后（每 250ms 自动同步）可以直接在右边口头提问，也可以在代码区右键选 **「MCP: 引用选中代码到 Gemini」** / **「MCP: 解释选中代码 / 查报错」**，或在左侧文件树右键文件/目录选 **「MCP: 引用此文件/目录到 Gemini」**，复制 `@文件:行号` 引用后粘贴到右侧 Gemini 窗口即可（也保留快捷键 `Ctrl+Alt+G`）。
+4. **直接问，或右键一键引用**：在 VS Code 划选代码后（每 250ms 自动同步）可以直接在右边口头提问，也可以在代码区右键选 **「MCP: 引用选中代码到 Gemini」**，或在左侧文件树右键文件/目录选 **「MCP: 引用此文件/目录到 Gemini」**，复制 `@文件:行号` 引用后粘贴到右侧 Gemini 窗口即可（也保留快捷键 `Ctrl+Alt+G`）。
    - 纯本地写入 `state\vscode_context.json`，零联网、零 Cookie、零 API；
    - 扩展端与网关端双重执行 `denied_globs` 与已授权 `[[workspaces]]` 边界校验，工作区外的文件绝不会暴露路径或代码内容。
 
