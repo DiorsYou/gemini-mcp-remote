@@ -40,13 +40,48 @@ if ($PublicUrl) {
     }
 }
 
-Write-Host "`n=== 4. Chrome Native Messaging 注册检查 ===" -ForegroundColor Cyan
-$nmKey = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.pc_remote_mcp.browser'
-if (Test-Path -LiteralPath $nmKey) {
-    Write-Host (Get-ItemProperty -LiteralPath $nmKey).'(default)' -ForegroundColor Green
+Write-Host "`n=== 4. 浏览器与 VS Code 扩展检查 ===" -ForegroundColor Cyan
+$chromeKey = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.pc_remote_mcp.browser'
+$edgeKey = 'HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.pc_remote_mcp.browser'
+$hasBrowser = $false
+if (Test-Path -LiteralPath $chromeKey) {
+    Write-Host "Chrome 后台桥接: $((Get-ItemProperty -LiteralPath $chromeKey).'(default)')" -ForegroundColor Green
+    $hasBrowser = $true
+}
+if (Test-Path -LiteralPath $edgeKey) {
+    Write-Host "Edge 后台桥接:   $((Get-ItemProperty -LiteralPath $edgeKey).'(default)')" -ForegroundColor Green
+    $hasBrowser = $true
+}
+if (-not $hasBrowser) {
+    Write-Host '浏览器后台桥接：未注册（可选，需要操控标签页时运行 .\scripts\register-chrome.ps1）' -ForegroundColor DarkGray
+}
+$vsExt = Get-ChildItem (Join-Path $env:USERPROFILE '.vscode\extensions') -Directory -Filter 'pc-remote-mcp.pc-remote-mcp-vscode-*' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($vsExt) {
+    Write-Host "VS Code 伴生扩展: 已安装 ($($vsExt.Name))" -ForegroundColor Green
 } else {
-    Write-Warning "尚未注册 Chrome 后台桥接（如需要操控浏览器，请运行 .\scripts\register-chrome.ps1）"
+    Write-Host 'VS Code 伴生扩展：未安装（可选，运行 .\scripts\install-vscode.ps1 安装）' -ForegroundColor DarkGray
 }
 
-Write-Host "`n=== 5. Windows 计划任务检查 ===" -ForegroundColor Cyan
-Get-ScheduledTask -TaskName 'PC Remote MCP*' -ErrorAction SilentlyContinue | Select-Object TaskName, State
+Write-Host "`n=== 5. 后台进程与计划任务检查 ===" -ForegroundColor Cyan
+$cfBin = Join-Path $root 'bin\cloudflared.exe'
+$procs = @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe' OR Name='cloudflared.exe' OR Name='pc-remote.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    ($_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
+    ($_.CommandLine -like '*pc_remote._gateway_runner*') -or
+    ($_.CommandLine -like '*pc_remote._tunnel_runner*') -or
+    ($_.CommandLine -like '*pc_remote.cli*serve*') -or
+    ($_.CommandLine -like '*pc-remote*serve*')
+})
+if ($procs.Count -gt 0) {
+    $procs | Select-Object ProcessId, Name | Format-Table -AutoSize
+} else {
+    Write-Warning '未检测到正在运行的网关或隧道后台进程'
+}
+
+$tasks = @(Get-ScheduledTask -TaskName 'PC Remote MCP*' -ErrorAction SilentlyContinue)
+if ($tasks.Count -gt 0) {
+    $tasks | Select-Object TaskName, State | Format-Table -AutoSize
+} else {
+    Write-Host '计划任务：未注册（使用桌面开关纯用户态模式启动时属正常现象）' -ForegroundColor DarkGray
+}
+
+Write-Host "`n=== 自检完成（可直接关闭此窗口）===" -ForegroundColor Green
