@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from typing import Any
 
 from ..config import AppConfig
@@ -71,49 +72,113 @@ def _is_windows() -> bool:
     return sys.platform == "win32"
 
 
+if _is_windows():
+    from ctypes import wintypes
+
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsWindow.argtypes = [wintypes.HWND]
+    _user32.IsWindow.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.GetWindowDC.argtypes = [wintypes.HWND]
+    _user32.GetWindowDC.restype = wintypes.HDC
+    _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _user32.ReleaseDC.restype = ctypes.c_int
+    _user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    _user32.PrintWindow.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.GetParent.argtypes = [wintypes.HWND]
+    _user32.GetParent.restype = wintypes.HWND
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = wintypes.LONG
+    _user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    _user32.SetWindowLongW.restype = wintypes.LONG
+
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    _gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    _gdi32.GetDIBits.argtypes = [
+        wintypes.HDC,
+        wintypes.HBITMAP,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.UINT,
+    ]
+    _gdi32.GetDIBits.restype = ctypes.c_int
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.DeleteObject.restype = wintypes.BOOL
+    _gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    _gdi32.DeleteDC.restype = wintypes.BOOL
+
+
 def _win32_list_windows(title_filter: str = "", limit: int = 50) -> list[dict[str, Any]]:
     if not _is_windows():
         return []
-    user32 = ctypes.windll.user32
-    fg = user32.GetForegroundWindow()
+    fg = int(_user32.GetForegroundWindow() or 0)
     results: list[dict[str, Any]] = []
     flt = title_filter.lower().strip()
 
-    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-
-    def enum_cb(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
+    def enum_cb(hwnd: int | None, _lparam: int) -> bool:
+        if not hwnd:
             return True
-        length = user32.GetWindowTextLengthW(hwnd)
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        length = _user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
             return True
         buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
+        _user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
         if not title:
             return True
         if flt and flt not in title.lower():
             return True
-        rect = (ctypes.c_long * 4)()
-        user32.GetWindowRect(hwnd, rect)
-        w, h = rect[2] - rect[0], rect[3] - rect[1]
-        if w <= 0 or h <= 0:
+        is_min = bool(_user32.IsIconic(hwnd))
+        rect = wintypes.RECT()
+        _user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        w, h = int(rect.right - rect.left), int(rect.bottom - rect.top)
+        if (w <= 0 or h <= 0) and not is_min:
             return True
-        pid = ctypes.c_ulong()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        pid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         results.append(
             {
                 "hwnd": int(hwnd),
                 "title": title[:200],
                 "pid": int(pid.value),
-                "is_foreground": int(hwnd) == int(fg),
-                "is_minimized": bool(user32.IsIconic(hwnd)),
-                "rect": {"left": rect[0], "top": rect[1], "width": w, "height": h},
+                "is_foreground": int(hwnd) == fg,
+                "is_minimized": is_min,
+                "rect": {"left": int(rect.left), "top": int(rect.top), "width": w, "height": h},
             }
         )
         return len(results) < limit
 
-    user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+    _user32.EnumWindows(_WNDENUMPROC(enum_cb), 0)
     return results
 
 
@@ -123,15 +188,15 @@ def _win32_capture_window_image(hwnd: int, fmt: str = "jpeg", max_width: int = 1
         raise ToolError("E_PLATFORM", "仅支持在 Windows 上抓取窗口画面")
     from PIL import Image
 
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-    if not user32.IsWindow(hwnd):
+    if not _user32.IsWindow(hwnd):
         raise ToolError("E_NOT_FOUND", f"窗口句柄无效：{hwnd}")
+    if _user32.IsIconic(hwnd):
+        raise ToolError("E_WINDOW_MINIMIZED", "窗口已最小化，请先调用 desktop_act(action='restore')。")
 
-    rect = (ctypes.c_long * 4)()
-    user32.GetWindowRect(hwnd, rect)
-    orig_w = int(rect[2] - rect[0])
-    orig_h = int(rect[3] - rect[1])
+    rect = wintypes.RECT()
+    _user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    orig_w = int(rect.right - rect.left)
+    orig_h = int(rect.bottom - rect.top)
     if orig_w <= 0 or orig_h <= 0:
         raise ToolError("E_WINDOW_MINIMIZED", "窗口尺寸为 0（可能已最小化），请先调用 desktop_act(action='restore')。")
 
@@ -150,15 +215,28 @@ def _win32_capture_window_image(hwnd: int, fmt: str = "jpeg", max_width: int = 1
             ("biClrImportant", ctypes.c_uint32),
         ]
 
-    hdc_win = user32.GetWindowDC(hwnd)
-    hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
-    hbmp = gdi32.CreateCompatibleBitmap(hdc_win, orig_w, orig_h)
-    old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+    hdc_win = None
+    hdc_mem = None
+    hbmp = None
+    old_obj = None
     try:
+        hdc_win = _user32.GetWindowDC(hwnd)
+        if not hdc_win:
+            raise ToolError("E_CAPTURE_FAILED", "GetWindowDC 获取窗口设备上下文失败")
+        hdc_mem = _gdi32.CreateCompatibleDC(hdc_win)
+        if not hdc_mem:
+            raise ToolError("E_CAPTURE_FAILED", "CreateCompatibleDC 创建内存上下文失败")
+        hbmp = _gdi32.CreateCompatibleBitmap(hdc_win, orig_w, orig_h)
+        if not hbmp:
+            raise ToolError("E_CAPTURE_FAILED", "CreateCompatibleBitmap 创建位图失败")
+        old_obj = _gdi32.SelectObject(hdc_mem, hbmp)
+        if not old_obj:
+            raise ToolError("E_CAPTURE_FAILED", "SelectObject 绑定绘图位图失败")
+
         PW_RENDERFULLCONTENT = 2
-        ok = user32.PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT)
+        ok = _user32.PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT)
         if not ok:
-            ok = user32.PrintWindow(hwnd, hdc_mem, 0)
+            ok = _user32.PrintWindow(hwnd, hdc_mem, 0)
         if not ok:
             raise ToolError("E_CAPTURE_FAILED", "PrintWindow 无法抓取该窗口画面（可能受硬件渲染保护）")
 
@@ -172,15 +250,19 @@ def _win32_capture_window_image(hwnd: int, fmt: str = "jpeg", max_width: int = 1
 
         buf_size = orig_w * orig_h * 4
         buf = ctypes.create_string_buffer(buf_size)
-        lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, orig_h, buf, ctypes.byref(bmi), 0)
+        lines = _gdi32.GetDIBits(hdc_mem, hbmp, 0, orig_h, buf, ctypes.byref(bmi), 0)
         if lines == 0:
             raise ToolError("E_CAPTURE_FAILED", "GetDIBits 读取窗口像素失败")
         img = Image.frombuffer("RGB", (orig_w, orig_h), buf, "raw", "BGRX", 0, 1).copy()
     finally:
-        gdi32.SelectObject(hdc_mem, old_obj)
-        gdi32.DeleteObject(hbmp)
-        gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(hwnd, hdc_win)
+        if hdc_mem and old_obj:
+            _gdi32.SelectObject(hdc_mem, old_obj)
+        if hbmp:
+            _gdi32.DeleteObject(hbmp)
+        if hdc_mem:
+            _gdi32.DeleteDC(hdc_mem)
+        if hdc_win:
+            _user32.ReleaseDC(hwnd, hdc_win)
 
     target_w = max(256, min(int(max_width), 1920))
     if img.width > target_w:
@@ -212,22 +294,35 @@ class NoticeOverlay:
 
     def __init__(self, on_takeover: Any) -> None:
         self._on_takeover = on_takeover
+        self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
         self._status_text = "AI 正在后台观察/操作桌面"
 
     def show(self, status_text: str = "AI 正在后台观察/操作桌面") -> None:
-        self._status_text = status_text
-        if not _is_windows():
-            return
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_evt.clear()
-        self._thread = threading.Thread(target=self._run_tk, daemon=True)
-        self._thread.start()
+        with self._lock:
+            self._status_text = status_text
+            if not _is_windows():
+                return
+            if self._thread is not None and self._thread.is_alive() and not self._stop_evt.is_set():
+                return
+            old = self._thread
+        # 若旧浮层线程正在退出，先短暂等待其销毁 Tk 窗口，避免新租约被旧线程误关
+        if old is not None and old.is_alive() and old is not threading.current_thread():
+            old.join(timeout=0.5)
+        with self._lock:
+            self._stop_evt.clear()
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._run_tk, daemon=True)
+            self._thread.start()
 
     def close(self) -> None:
-        self._stop_evt.set()
+        with self._lock:
+            self._stop_evt.set()
+            t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=0.5)
 
     def _run_tk(self) -> None:
         try:
@@ -246,11 +341,13 @@ class NoticeOverlay:
             GWL_EXSTYLE = -20
             WS_EX_NOACTIVATE = 0x08000000
             WS_EX_TOOLWINDOW = 0x00000080
-            hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            hwnd = int(_user32.GetParent(root.winfo_id()) or root.winfo_id())
+            style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
 
-            lbl = tk.Label(root, text=self._status_text, fg="#f8fafc", bg="#111827", font=("Microsoft YaHei UI", 9))
+            with self._lock:
+                initial_text = self._status_text
+            lbl = tk.Label(root, text=initial_text, fg="#f8fafc", bg="#111827", font=("Microsoft YaHei UI", 9))
             lbl.pack(side="left", padx=12)
 
             def stop_click() -> None:
@@ -272,17 +369,24 @@ class NoticeOverlay:
             btn.pack(side="right", padx=8, pady=5)
 
             def poll() -> None:
-                if self._stop_evt.is_set():
+                with self._lock:
+                    should_stop = self._stop_evt.is_set()
+                    text = self._status_text
+                if should_stop:
                     root.destroy()
                     return
-                lbl.config(text=self._status_text)
-                root.after(200, poll)
+                lbl.config(text=text)
+                root.after(100, poll)
 
-            root.after(200, poll)
+            root.after(100, poll)
             root.mainloop()
         except Exception:
             # 无图形界面环境或 Tk 不可用时静默降级
             pass
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
 
 
 class MainDesktopBackend(DesktopBackend):
@@ -326,10 +430,10 @@ class MainDesktopBackend(DesktopBackend):
             win = auto.ControlFromHandle(hwnd)
             if not win:
                 raise ToolError("E_NOT_FOUND", f"UIA 无法附加到窗口 hwnd={hwnd}")
-            queue = [(win, 0)]
+            queue = deque([(win, 0)])
             visited = 0
             while queue and visited < 1500:
-                node, depth = queue.pop(0)
+                node, depth = queue.popleft()
                 visited += 1
                 try:
                     ctype = node.ControlTypeName
@@ -340,9 +444,9 @@ class MainDesktopBackend(DesktopBackend):
                             is_pwd = bool(node.IsPassword)
                         except Exception:
                             pass
-                        # 不对密码框分配可编辑/读取 ref
-                        if not is_pwd:
-                            runtime_id = tuple(node.GetRuntimeId() or ())
+                        # 不对密码框或缺少 RuntimeId 的控件分配可编辑/读取 ref
+                        runtime_id = tuple(node.GetRuntimeId() or ())
+                        if not is_pwd and runtime_id:
                             rect = node.BoundingRectangle
                             ref = "ctl_" + secrets.token_hex(6)
                             entry = {
@@ -423,13 +527,17 @@ class MainDesktopBackend(DesktopBackend):
         return payload
 
     def _find_control_by_runtime_id(self, hwnd: int, runtime_id: tuple[Any, ...]) -> Any:
+        if not runtime_id:
+            return None
         import uiautomation as auto
 
         win = auto.ControlFromHandle(hwnd)
-        queue = [(win, 0)]
+        if not win:
+            return None
+        queue = deque([(win, 0)])
         visited = 0
         while queue and visited < 2000:
-            node, depth = queue.pop(0)
+            node, depth = queue.popleft()
             visited += 1
             try:
                 if tuple(node.GetRuntimeId() or ()) == runtime_id:
@@ -452,35 +560,57 @@ class MainDesktopBackend(DesktopBackend):
         allow_foreground: bool,
     ) -> dict[str, Any]:
         if action in ("restore", "maximize", "minimize", "focus"):
-            win = self._find_window(hwnd, window_title)
-            user32 = ctypes.windll.user32
+            if not _is_windows():
+                raise ToolError("E_PLATFORM", "仅支持在 Windows 上操作桌面窗口")
+            if hwnd is not None and _user32.IsWindow(int(hwnd)):
+                target_hwnd = int(hwnd)
+            else:
+                win = self._find_window(hwnd, window_title)
+                target_hwnd = int(win["hwnd"])
             if action == "focus":
                 if not allow_foreground:
                     raise ToolError("E_FOCUS_DENIED", "默认禁止抢焦点，如确需置前请显式传 allow_foreground=true")
-                user32.SetForegroundWindow(win["hwnd"])
-                return {"ok": True, "action": action, "hwnd": win["hwnd"]}
-            cmd_map = {"restore": 9, "maximize": 3, "minimize": 6}
-            user32.ShowWindow(win["hwnd"], cmd_map[action])
-            return {"ok": True, "action": action, "hwnd": win["hwnd"]}
+                _user32.SetForegroundWindow(target_hwnd)
+                return {"ok": True, "action": action, "hwnd": target_hwnd}
+            if action == "maximize":
+                if not allow_foreground:
+                    raise ToolError("E_FOCUS_DENIED", "maximize 会激活窗口并抢占焦点，如确需最大化请显式传 allow_foreground=true")
+                _user32.ShowWindow(target_hwnd, 3)  # SW_SHOWMAXIMIZED
+                return {"ok": True, "action": action, "hwnd": target_hwnd}
+            if action == "restore":
+                # 默认用 SW_SHOWNOACTIVATE(4) 恢复窗口且不抢焦点；显式 allow_foreground 时才 SW_RESTORE(9)
+                _user32.ShowWindow(target_hwnd, 9 if allow_foreground else 4)
+                return {"ok": True, "action": action, "hwnd": target_hwnd}
+            # minimize: SW_SHOWMINNOACTIVE(7) 不抢焦点
+            _user32.ShowWindow(target_hwnd, 7)
+            return {"ok": True, "action": action, "hwnd": target_hwnd}
 
         if action not in ("set_text", "invoke"):
             raise ToolError("E_INVALID_ARGUMENT", f"不支持的 desktop_act action: {action}")
         if not control_ref:
             raise ToolError("E_INVALID_ARGUMENT", "set_text / invoke 必须提供 control_ref")
+        if not _is_windows():
+            raise ToolError("E_PLATFORM", "仅支持在 Windows 上执行后台 UIA 操作")
 
+        # 先只读取不弹出，确保命中 E_FOREGROUND_PROTECTED 后用户改传 allow_foreground=true 仍可复用该 ref
         with self._lock:
             self._prune_refs()
-            entry = self._refs.pop(control_ref, None)
+            entry = self._refs.get(control_ref)
         if entry is None:
             raise ToolError("E_STALE_GUI_REF", "control_ref 已失效或已使用，请重新调用 desktop_observe。")
 
-        fg_hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+        fg_hwnd = int(_user32.GetForegroundWindow() or 0)
         if entry["hwnd"] == fg_hwnd and not allow_foreground:
             raise ToolError(
                 "E_FOREGROUND_PROTECTED",
                 "目标窗口当前正处于你的前台焦点中，为防打断输入已拒绝后台操作。请先切开窗口或显式传 allow_foreground=true。",
                 extra={"human_yielded": True},
             )
+
+        with self._lock:
+            entry = self._refs.pop(control_ref, None)
+        if entry is None:
+            raise ToolError("E_STALE_GUI_REF", "control_ref 已失效或已使用，请重新调用 desktop_observe。")
 
         import uiautomation as auto
 
@@ -527,34 +657,41 @@ class WindowsDesktopManager:
         self.backends: dict[str, DesktopBackend] = {
             "background": MainDesktopBackend(config),
         }
+        self._lock = threading.Lock()
         self._usage_id: str | None = None
         self._human_yielded = False
         self._overlay = NoticeOverlay(on_takeover=self._handle_takeover)
 
     def _handle_takeover(self) -> None:
-        self._human_yielded = True
-        self._usage_id = None
+        with self._lock:
+            self._human_yielded = True
+            self._usage_id = None
         self.audit.log("desktop_human_takeover")
 
     def begin_use(self, reason: str = "AI 正在后台观察/操作桌面") -> dict[str, Any]:
-        self._usage_id = "lease_" + secrets.token_hex(4)
-        self._human_yielded = False
+        usage_id = "lease_" + secrets.token_hex(4)
+        with self._lock:
+            self._usage_id = usage_id
+            self._human_yielded = False
+            backends = list(self.backends.keys())
         if self.config.desktop_overlay_enabled:
             self._overlay.show(reason[:40])
-        self.audit.log("desktop_lease_started", usage_id=self._usage_id)
-        return {"ok": True, "usage_id": self._usage_id, "human_yielded": False, "backends": list(self.backends.keys())}
+        self.audit.log("desktop_lease_started", usage_id=usage_id)
+        return {"ok": True, "usage_id": usage_id, "human_yielded": False, "backends": backends}
 
     def status(self) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "active": self._usage_id is not None,
-            "usage_id": self._usage_id,
-            "human_yielded": self._human_yielded,
-            "backends": list(self.backends.keys()),
-        }
+        with self._lock:
+            return {
+                "ok": True,
+                "active": self._usage_id is not None,
+                "usage_id": self._usage_id,
+                "human_yielded": self._human_yielded,
+                "backends": list(self.backends.keys()),
+            }
 
     def end_use(self, usage_id: str = "") -> dict[str, Any]:
-        self._usage_id = None
+        with self._lock:
+            self._usage_id = None
         self._overlay.close()
         self.audit.log("desktop_lease_ended", usage_id=usage_id)
         return {"ok": True, "active": False}
@@ -567,7 +704,9 @@ class WindowsDesktopManager:
             )
         if desktop not in self.backends:
             raise ToolError("E_INVALID_ARGUMENT", f"未知桌面后端: {desktop}")
-        if self._human_yielded:
+        with self._lock:
+            yielded = self._human_yielded
+        if yielded:
             raise ToolError(
                 "E_HUMAN_YIELDED",
                 "用户已点击「停止并接管」。如需继续，请先告知用户并重新调用 desktop_lease(action='begin_use')。",
@@ -648,6 +787,7 @@ def register_tools(registry: ToolRegistry) -> None:
             min_access="full",
             handler=desktop_lease,
             category="desktop",
+            annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         )
     )
     registry.register(
@@ -700,5 +840,6 @@ def register_tools(registry: ToolRegistry) -> None:
             min_access="full",
             handler=desktop_act,
             category="desktop",
+            annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         )
     )

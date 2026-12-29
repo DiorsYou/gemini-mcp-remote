@@ -18,12 +18,27 @@ from . import AppContext, ToolDef, ToolError, ToolRegistry
 from .desktop_win import check_uia_available
 from .editor_context import collect_vscode_context_summary
 
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+    _kernel32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+    _kernel32.GetTickCount64.argtypes = []
+    _kernel32.GetTickCount64.restype = ctypes.c_uint64
+    _kernel32.GetLogicalDrives.argtypes = []
+    _kernel32.GetLogicalDrives.restype = wintypes.DWORD
+    _kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetDriveTypeW.restype = wintypes.UINT
+
 
 def _has_cloudflared() -> bool:
     if shutil.which("cloudflared") is not None:
         return True
-    local_bin = Path(__file__).resolve().parents[3] / "bin" / "cloudflared.exe"
-    return local_bin.is_file()
+    for base in (Path(__file__).resolve().parents[3], Path.cwd()):
+        if (base / "bin" / "cloudflared.exe").is_file():
+            return True
+    return False
 
 
 def _collect_memory_and_uptime() -> tuple[dict[str, Any], float | None]:
@@ -46,7 +61,7 @@ def _collect_memory_and_uptime() -> tuple[dict[str, Any], float | None]:
     stat = MEMORYSTATUSEX()
     stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
     mem: dict[str, Any] = {}
-    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+    if _kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
         gb = 1024**3
         mem = {
             "percent_used": int(stat.dwMemoryLoad),
@@ -54,7 +69,7 @@ def _collect_memory_and_uptime() -> tuple[dict[str, Any], float | None]:
             "available_gb": round(stat.ullAvailPhys / gb, 2),
             "used_gb": round((stat.ullTotalPhys - stat.ullAvailPhys) / gb, 2),
         }
-    uptime_ms = ctypes.windll.kernel32.GetTickCount64()
+    uptime_ms = int(_kernel32.GetTickCount64())
     return mem, round(float(uptime_ms) / 3_600_000.0, 2)
 
 
@@ -62,21 +77,27 @@ def _collect_disks() -> list[dict[str, Any]]:
     gb = 1024**3
     disks: list[dict[str, Any]] = []
     if sys.platform == "win32":
-        for ch in string.ascii_uppercase:
+        DRIVE_REMOVABLE = 2
+        DRIVE_FIXED = 3
+        mask = int(_kernel32.GetLogicalDrives())
+        for idx, ch in enumerate(string.ascii_uppercase):
+            if not (mask & (1 << idx)):
+                continue
             root = f"{ch}:\\"
-            if os.path.exists(root):
-                try:
-                    u = shutil.disk_usage(root)
-                    disks.append(
-                        {
-                            "drive": root,
-                            "total_gb": round(u.total / gb, 1),
-                            "free_gb": round(u.free / gb, 1),
-                            "percent_used": round((u.used / u.total) * 100, 1) if u.total else 0.0,
-                        }
-                    )
-                except OSError:
-                    continue
+            if int(_kernel32.GetDriveTypeW(root)) not in (DRIVE_FIXED, DRIVE_REMOVABLE):
+                continue
+            try:
+                u = shutil.disk_usage(root)
+                disks.append(
+                    {
+                        "drive": root,
+                        "total_gb": round(u.total / gb, 1),
+                        "free_gb": round(u.free / gb, 1),
+                        "percent_used": round((u.used / u.total) * 100, 1) if u.total else 0.0,
+                    }
+                )
+            except OSError:
+                continue
     else:
         u = shutil.disk_usage("/")
         disks.append(
@@ -113,16 +134,16 @@ def collect_doctor_report(ctx: AppContext) -> dict[str, Any]:
         "desktop_uia": check_uia_available(),
         "desktop_backends": list(ctx.desktop.backends.keys()) if ctx.desktop else [],
         "desktop_child_session_extensible": True,
-        "job_survival_mode": "detached_process",
+        "job_survival_mode": "create_no_window",
         "loaded_plugins": ctx.registry.loaded_plugins if ctx.registry else [],
         "visible_tools": [t.name for t in ctx.registry.visible_tools(eff)] if ctx.registry else [],
     }
 
 
 def _send_windows_toast(title: str, message: str) -> dict[str, Any]:
-    """零依赖通过 PowerShell 调用 Windows 原生 Toast 通知（异步不阻塞）。"""
+    """零依赖通过 PowerShell 调用 Windows 原生 Toast 通知。"""
     if sys.platform != "win32":
-        return {"ok": False, "error": "仅支持 Windows 桌面通知"}
+        raise ToolError("E_PLATFORM", "仅支持 Windows 桌面通知")
     clean_title = (title or "pc-remote-mcp")[:80]
     clean_msg = (message or "")[:240]
     # 使用环境变量传参，彻底避免 PowerShell 引号/反引号注入问题
@@ -144,8 +165,11 @@ def _send_windows_toast(title: str, message: str) -> dict[str, Any]:
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             creationflags=0x08000000 if os.name == "nt" else 0,
         )
@@ -159,8 +183,17 @@ def _send_windows_toast(title: str, message: str) -> dict[str, Any]:
 def _recent_audit_compact(log_path: Path, limit: int = 8) -> list[dict[str, Any]]:
     if not log_path.is_file():
         return []
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fh:
+            if size > 65536:
+                fh.seek(size - 65536)
+                fh.readline()
+            raw = fh.read()
+    except OSError:
+        return []
     out: list[dict[str, Any]] = []
-    for line in reversed(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]):
+    for line in reversed(raw.decode("utf-8", errors="replace").splitlines()[-limit:]):
         try:
             out.append(json.loads(line))
         except json.JSONDecodeError:

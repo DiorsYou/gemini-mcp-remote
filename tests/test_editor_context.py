@@ -178,3 +178,32 @@ def test_vscode_context_blocks_outside_workspace_sensitive_and_paused(tmp_path: 
     paused = tool.handler({}, ctx)
     assert paused["ok"] is True
     assert paused["paused"] is True
+
+
+def test_vscode_context_gb18030_and_malformed_timestamps(tmp_path: Path):
+    ctx, ws_dir, state_dir, _ = _make_ctx(tmp_path)
+    tool = ctx.registry.get("vscode_get_context")
+
+    gbk_file = ws_dir / "legacy_gbk.py"
+    gbk_file.write_bytes("# 中文注释\nx = '你好世界'\n".encode("gb18030"))
+    (state_dir / "vscode_context.json").write_text(
+        json.dumps(
+            {
+                "updated_at": "not-a-number",
+                "paused": False,
+                "active_file": str(gbk_file),
+                "cursor": {"line": "bad", "character": "bad"},
+                "selections": [{"start_line": "bad", "end_line": "bad", "text": "x = '你好世界'"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = tool.handler({"include_surrounding_lines": 2}, ctx)
+    assert res["ok"] is True
+    assert res["age_seconds"] is None
+    assert "中文注释" in res["surrounding"]["content"]
+    assert "\ufffd" not in res["surrounding"]["content"]
+
+    doc = ctx.registry.get("pc_doctor").handler({}, ctx)
+    assert doc["vscode_context"]["connected"] is True
+    assert doc["vscode_context"]["age_seconds"] is None

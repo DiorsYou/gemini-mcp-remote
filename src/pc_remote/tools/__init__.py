@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -52,7 +53,7 @@ class ToolDef:
         is_read_only = self.min_access == "read"
         return {
             "readOnlyHint": is_read_only,
-            "destructiveHint": False if is_read_only else self.name in ("file_write", "job_run", "job_cancel"),
+            "destructiveHint": not is_read_only,
             "idempotentHint": is_read_only,
             "openWorldHint": self.name == "browser_bg",
         }
@@ -76,6 +77,7 @@ class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, ToolDef] = {}
         self.loaded_plugins: list[str] = []
+        self.failed_plugins: list[dict[str, str]] = []
 
     def register(self, tool: ToolDef) -> None:
         self._tools[tool.name] = tool
@@ -97,16 +99,24 @@ class ToolRegistry:
         for py_file in sorted(plugins_dir.glob("*.py")):
             if py_file.name.startswith("_"):
                 continue
-            spec = importlib.util.spec_from_file_location(f"pc_remote_plugin_{py_file.stem}", py_file)
+            mod_name = f"pc_remote_plugin_{py_file.stem}"
+            spec = importlib.util.spec_from_file_location(mod_name, py_file)
             if spec is None or spec.loader is None:
                 continue
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            hook = getattr(mod, "register_tools", None)
-            if callable(hook):
-                hook(self, ctx)
-                loaded.append(py_file.name)
-                ctx.audit.log("plugin_loaded", plugin=py_file.name)
+            sys.modules[mod_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+                hook = getattr(mod, "register_tools", None)
+                if callable(hook):
+                    hook(self, ctx)
+                    loaded.append(py_file.name)
+                    ctx.audit.log("plugin_loaded", plugin=py_file.name)
+            except Exception as exc:
+                sys.modules.pop(mod_name, None)
+                err = str(exc)[:300]
+                self.failed_plugins.append({"plugin": py_file.name, "error": err})
+                ctx.audit.log("plugin_load_failed", plugin=py_file.name, error=err)
         self.loaded_plugins.extend(loaded)
         return loaded
 

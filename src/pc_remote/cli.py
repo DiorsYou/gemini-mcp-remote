@@ -20,6 +20,71 @@ from .tools.system import collect_doctor_report
 # 源码仓库根目录（通过 uv 可编辑安装时始终指向项目根目录，便于全局命令定位配置）
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
+# 非可编辑安装（如 wheel / uv tool）缺少仓库根目录 config.example.toml 时的内嵌安全模板
+_DEFAULT_CONFIG_TEMPLATE = """# pc-remote-mcp 配置文件
+listen_host = "127.0.0.1"
+listen_port = 18731
+
+# 对外暴露的公网 HTTPS 源地址（不要带路径，不要带末尾斜杠）
+public_url = "https://example.ts.net"
+
+# 状态目录（保存 OAuth 令牌摘要、任务账本、审计日志、Chrome 桥接凭证）
+# 安全规则：必须位于所有共享工作区目录之外！
+state_dir = "state"
+
+# 默认权限等级：read | write | project | full
+access_level = "read"
+
+denied_globs = [
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.pfx",
+    "*.p12",
+    "id_rsa*",
+    "id_ed25519*",
+    "credentials.json",
+    "secrets.json",
+]
+
+oauth_redirect_hosts = [
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
+    "vertexaisearch.cloud.google.com",
+]
+
+allow_loopback_redirect = true
+
+max_read_bytes = 524288
+max_file_results = 200
+max_search_matches = 200
+job_retention_count = 200
+
+desktop_overlay_enabled = true
+
+# 扩展插件目录（可选，放入自定义 *.py 并实现 register_tools(registry, ctx)）
+plugins_dir = "plugins"
+
+# 允许 AI 访问的工作区（必须放在文件末尾，避免 TOML 将后续顶层配置吞入 [[workspaces]]）
+[[workspaces]]
+name = "demo"
+path = "demo-workspace"
+host = "local"
+"""
+
+
+def _configure_utf8_stdio() -> None:
+    """在非 UTF-8 控制台/管道（如英文 Windows CP1252）下避免打印中文触发 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
 
 def discover_config_path(
     explicit: str | Path | None = None,
@@ -82,8 +147,11 @@ def cmd_init(args: argparse.Namespace) -> int:
     cfg_target = base / "config.toml"
     if not cfg_target.exists():
         example = _REPO_ROOT / "config.example.toml"
-        text = example.read_text(encoding="utf-8")
-        text = text.replace("D:/gemini-mcp-remote", base.as_posix())
+        if example.is_file():
+            text = example.read_text(encoding="utf-8")
+            text = text.replace("D:/gemini-mcp-remote", base.as_posix())
+        else:
+            text = _DEFAULT_CONFIG_TEMPLATE
         cfg_target.write_text(text, encoding="utf-8")
         print(f"已创建配置文件：{cfg_target}")
     else:
@@ -120,7 +188,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         host=cfg.listen_host,
         port=cfg.listen_port,
         proxy_headers=True,
-        forwarded_allow_ips="127.0.0.1",
+        forwarded_allow_ips="127.0.0.1,::1",
         log_config=_build_uvicorn_log_config(),
     )
     return 0
@@ -202,6 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

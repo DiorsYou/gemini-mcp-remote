@@ -16,7 +16,7 @@ def _run_git(cwd: Path, git_args: list[str], *, timeout: int = 15, max_chars: in
     git_bin = shutil.which("git")
     if not git_bin:
         raise ToolError("E_GIT_MISSING", "本机未找到 git 命令")
-    cmd = [git_bin, "--no-pager", *git_args]
+    cmd = [git_bin, "-c", "core.quotepath=false", "--no-pager", *git_args]
     try:
         proc = subprocess.run(
             cmd,
@@ -47,10 +47,33 @@ def _resolve_repo_root(args: dict[str, Any], ctx: AppContext) -> Path:
     return ws.path
 
 
+def _build_git_exclude_pathspecs(denied_globs: list[str]) -> list[str]:
+    specs: list[str] = []
+    seen: set[str] = set()
+    for raw_pat in denied_globs:
+        pat = raw_pat.replace("\\", "/").strip().lstrip("/")
+        if not pat:
+            continue
+        candidates = [pat, f"**/{pat}"] if not pat.startswith("**/") else [pat]
+        if not pat.endswith("/**") and not pat.endswith("*"):
+            candidates.extend([f"{pat}/**", f"**/{pat}/**"])
+        for cand in candidates:
+            spec = f":(exclude,glob,icase){cand}"
+            if spec not in seen:
+                seen.add(spec)
+                specs.append(spec)
+    return specs
+
+
 def register_tools(registry: ToolRegistry) -> None:
     def git_status(args: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
         root = _resolve_repo_root(args, ctx)
-        branch = _run_git(root, ["rev-parse", "--abbrev-ref", "HEAD"], max_chars=200).strip()
+        branch = _run_git(root, ["branch", "--show-current"], max_chars=200).strip()
+        if not branch:
+            try:
+                branch = _run_git(root, ["rev-parse", "--abbrev-ref", "HEAD"], max_chars=200).strip()
+            except ToolError:
+                branch = ""
         short_out = _run_git(root, ["status", "--short", "--branch"], max_chars=20_000)
         return {"ok": True, "workspace_root": str(root), "branch": branch, "status": short_out}
 
@@ -60,6 +83,7 @@ def register_tools(registry: ToolRegistry) -> None:
         if bool(args.get("staged", False)):
             git_args.append("--cached")
         rel_path = str(args.get("path") or "").strip()
+        excludes = [] if ctx.config.allow_sensitive_reads else _build_git_exclude_pathspecs(ctx.config.denied_globs)
         if rel_path:
             try:
                 _, safe_rel = safe_resolve_in_workspace(
@@ -70,7 +94,9 @@ def register_tools(registry: ToolRegistry) -> None:
                 )
             except PermissionError as exc:
                 raise ToolError("E_PERMISSION", str(exc)) from exc
-            git_args.extend(["--", safe_rel])
+            git_args.extend(["--", safe_rel, *excludes])
+        elif excludes:
+            git_args.extend(["--", ".", *excludes])
         max_chars = max(1000, min(int(args.get("max_chars") or 30_000), 100_000))
         diff_out = _run_git(root, git_args, max_chars=max_chars)
         return {"ok": True, "staged": bool(args.get("staged", False)), "diff": diff_out}

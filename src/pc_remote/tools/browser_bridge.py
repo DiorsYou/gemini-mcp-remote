@@ -26,6 +26,7 @@ class BrowserBridgeServer:
         self.port: int | None = None
         self._server: asyncio.AbstractServer | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._write_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._connected_clients = 0
 
@@ -41,7 +42,14 @@ class BrowserBridgeServer:
         )
         self.audit.log("browser_bridge_started", port=self.port)
 
+    def _fail_pending(self, code: str, message: str) -> None:
+        for req_id, fut in list(self._pending.items()):
+            if not fut.done():
+                fut.set_exception(ToolError(code, message))
+            self._pending.pop(req_id, None)
+
     async def stop(self) -> None:
+        had_started = self._server is not None or self.port is not None
         if self._writer is not None:
             try:
                 self._writer.close()
@@ -56,14 +64,13 @@ class BrowserBridgeServer:
             except Exception:
                 pass
             self._server = None
-        for fut in self._pending.values():
-            if not fut.done():
-                fut.set_exception(ToolError("E_BRIDGE_DISCONNECTED", "Chrome 桥接已关闭"))
-        self._pending.clear()
-        try:
-            self.info_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        self.port = None
+        self._fail_pending("E_BRIDGE_DISCONNECTED", "Chrome 桥接已关闭")
+        if had_started:
+            try:
+                self.info_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def status_summary(self) -> dict[str, Any]:
         return {
@@ -74,11 +81,17 @@ class BrowserBridgeServer:
         }
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        authenticated = False
         try:
             first = await asyncio.wait_for(reader.readline(), timeout=5.0)
             if not first:
                 return
             auth_msg = json.loads(first.decode("utf-8"))
+            if not isinstance(auth_msg, dict):
+                writer.write(b'{"type":"auth_fail"}\n')
+                await writer.drain()
+                self.audit.log("browser_bridge_auth_failed")
+                return
             supplied = str(auth_msg.get("token") or "")
             if auth_msg.get("type") != "auth" or not hmac.compare_digest(supplied, self.token):
                 writer.write(b'{"type":"auth_fail"}\n')
@@ -88,13 +101,15 @@ class BrowserBridgeServer:
             writer.write(b'{"type":"auth_ok"}\n')
             await writer.drain()
 
-            # 新连接接管旧连接
+            # 新连接接管旧连接，立即中止挂在旧连接上的在途请求
             if self._writer is not None and self._writer is not writer:
+                self._fail_pending("E_BRIDGE_DISCONNECTED", "Chrome 扩展已重新连接，旧连接在途请求已中止")
                 try:
                     self._writer.close()
                 except Exception:
                     pass
             self._writer = writer
+            authenticated = True
             self._connected_clients += 1
             self.audit.log("browser_bridge_connected")
 
@@ -104,22 +119,22 @@ class BrowserBridgeServer:
                     break
                 try:
                     msg = json.loads(line.decode("utf-8"))
-                except Exception:
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(msg, dict):
                     continue
                 req_id = str(msg.get("id") or "")
                 fut = self._pending.pop(req_id, None)
                 if fut is not None and not fut.done():
                     fut.set_result(msg)
-        except (asyncio.TimeoutError, ConnectionError, OSError, json.JSONDecodeError):
+        except (asyncio.TimeoutError, ConnectionError, OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
             pass
         finally:
+            if authenticated:
+                self._connected_clients = max(0, self._connected_clients - 1)
             if self._writer is writer:
                 self._writer = None
-                self._connected_clients = max(0, self._connected_clients - 1)
-                for req_id, fut in list(self._pending.items()):
-                    if not fut.done():
-                        fut.set_exception(ToolError("E_BRIDGE_DISCONNECTED", "Chrome 扩展连接已断开"))
-                    self._pending.pop(req_id, None)
+                self._fail_pending("E_BRIDGE_DISCONNECTED", "Chrome 扩展连接已断开")
                 self.audit.log("browser_bridge_disconnected")
             try:
                 writer.close()
@@ -135,16 +150,25 @@ class BrowserBridgeServer:
             )
         req_id = uuid.uuid4().hex
         msg = {"id": req_id, **payload}
+        encoded = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = fut
         try:
-            self._writer.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
-            await self._writer.drain()
+            async with self._write_lock:
+                writer = self._writer
+                if writer is None or writer.is_closing():
+                    raise ToolError("E_CHROME_NOT_CONNECTED", "Chrome 后台扩展尚未连接。")
+                try:
+                    writer.write(encoded)
+                    await writer.drain()
+                except (ConnectionError, OSError) as exc:
+                    raise ToolError("E_BRIDGE_DISCONNECTED", f"向 Chrome 扩展发送请求失败：{exc}") from exc
             reply = await asyncio.wait_for(fut, timeout=timeout_sec)
         except asyncio.TimeoutError as exc:
-            self._pending.pop(req_id, None)
             raise ToolError("E_TIMEOUT", "等待 Chrome 扩展响应超时", side_effect="unknown") from exc
+        finally:
+            self._pending.pop(req_id, None)
         if reply.get("error"):
             side = "unknown" if reply.get("unknown") else "none"
             raise ToolError("E_CHROME_ACTION", str(reply["error"]), side_effect=side)
@@ -195,5 +219,6 @@ def register_tools(registry: ToolRegistry) -> None:
             min_access="full",
             handler=browser_bg,
             category="browser",
+            annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
         )
     )

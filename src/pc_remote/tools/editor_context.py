@@ -71,6 +71,32 @@ def _is_blocked_sensitive(rel_posix: str, ctx: AppContext) -> bool:
     return is_sensitive_relpath(rel_posix, ctx.config.denied_globs)
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val) if val is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 1) -> int:
+    try:
+        return int(val) if val is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _decode_text_best_effort(raw_bytes: bytes) -> str:
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes.decode("utf-8-sig", errors="replace")
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return raw_bytes.decode("gb18030")
+        except UnicodeDecodeError:
+            return raw_bytes.decode("utf-8", errors="replace")
+
+
 def _read_surrounding_snippet(
     file_path: Path,
     start_line: int,
@@ -85,7 +111,7 @@ def _read_surrounding_snippet(
         return None
     if len(raw_bytes) > 2 * 1024 * 1024:
         return None
-    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    text = _decode_text_best_effort(raw_bytes)
     lines = text.splitlines()
     if not lines:
         return {"start_line": 1, "end_line": 0, "total_lines": 0, "content": ""}
@@ -117,7 +143,7 @@ def collect_vscode_context_summary(ctx: AppContext) -> dict[str, Any]:
             "stale": False,
             "age_seconds": None,
         }
-    updated_at = float(data.get("updated_at") or 0.0)
+    updated_at = _safe_float(data.get("updated_at"), 0.0)
     age = round(max(0.0, time.time() - updated_at), 1) if updated_at > 0 else None
     return {
         "connected": True,
@@ -142,7 +168,7 @@ def register_tools(registry: ToolRegistry) -> None:
                 "hint": "未检测到 VS Code 伴生扩展上下文文件。请运行 scripts/install-vscode.ps1 安装扩展并在 VS Code 中打开工作区文件。",
             }
 
-        updated_at = float(data.get("updated_at") or 0.0)
+        updated_at = _safe_float(data.get("updated_at"), 0.0)
         age_sec = round(max(0.0, time.time() - updated_at), 1) if updated_at > 0 else None
         stale = bool(age_sec is not None and age_sec > STALE_THRESHOLD_SEC)
 
@@ -232,8 +258,8 @@ def register_tools(registry: ToolRegistry) -> None:
             }
 
         raw_cursor = data.get("cursor") if isinstance(data.get("cursor"), dict) else {}
-        cursor_line = max(1, int(raw_cursor.get("line") or 1))
-        cursor_char = max(1, int(raw_cursor.get("character") or 1))
+        cursor_line = max(1, _safe_int(raw_cursor.get("line"), 1))
+        cursor_char = max(1, _safe_int(raw_cursor.get("character"), 1))
 
         selections: list[dict[str, Any]] = []
         raw_sels = data.get("selections") if isinstance(data.get("selections"), list) else []
@@ -241,8 +267,8 @@ def register_tools(registry: ToolRegistry) -> None:
         for item in raw_sels[:5]:
             if not isinstance(item, dict):
                 continue
-            s_line = max(1, int(item.get("start_line") or cursor_line))
-            e_line = max(s_line, int(item.get("end_line") or s_line))
+            s_line = max(1, _safe_int(item.get("start_line"), cursor_line))
+            e_line = max(s_line, _safe_int(item.get("end_line"), s_line))
             sel_text = str(item.get("text") or "")
             truncated = False
             if len(sel_text) > remaining_chars:
@@ -252,9 +278,9 @@ def register_tools(registry: ToolRegistry) -> None:
             selections.append(
                 {
                     "start_line": s_line,
-                    "start_character": max(1, int(item.get("start_character") or 1)),
+                    "start_character": max(1, _safe_int(item.get("start_character"), 1)),
                     "end_line": e_line,
-                    "end_character": max(1, int(item.get("end_character") or 1)),
+                    "end_character": max(1, _safe_int(item.get("end_character"), 1)),
                     "is_empty": bool(item.get("is_empty", len(sel_text) == 0)),
                     "text": sel_text,
                     "truncated": truncated,
@@ -284,8 +310,8 @@ def register_tools(registry: ToolRegistry) -> None:
                         "workspace": d_ws,
                         "relative_path": d_rel,
                         "severity": str(d.get("severity") or "error"),
-                        "line": max(1, int(d.get("line") or 1)),
-                        "character": max(1, int(d.get("character") or 1)),
+                        "line": max(1, _safe_int(d.get("line"), 1)),
+                        "character": max(1, _safe_int(d.get("character"), 1)),
                         "source": str(d.get("source") or "")[:60],
                         "message": str(d.get("message") or "")[:400],
                     }

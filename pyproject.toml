@@ -1,17 +1,24 @@
 [project]
 name = "pc-remote-mcp"
 version = "0.1.0"
-description = "Windows 远程 MCP 网关，供 Gemini 网页/手机端 Custom Apps 安全操控本机开发、后台 Chrome/Edge 与 Windows UIA 桌面"
+description = "Windows 远程 MCP 网关，供 Gemini 网页端 Custom Apps 安全操控本机开发、后台 Chrome/Edge 与 Windows UIA 桌面"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "DiorsYou" }]
 requires-python = ">=3.11"
 dependencies = [
     "starlette>=0.41.0",
     "uvicorn>=0.32.0",
     "python-multipart>=0.0.12",
-    "pydantic>=2.9.0",
     "pillow>=11.0.0",
     "comtypes>=1.4.8; sys_platform == 'win32'",
     "uiautomation>=2.0.20; sys_platform == 'win32'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/DiorsYou/gemini-mcp-remote"
+Repository = "https://github.com/DiorsYou/gemini-mcp-remote"
+Issues = "https://github.com/DiorsYou/gemini-mcp-remote/issues"
 
 [project.optional-dependencies]
 dev = [

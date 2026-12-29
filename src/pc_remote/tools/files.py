@@ -12,15 +12,22 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from ..config import is_path_within
 from ..security import atomic_write_bytes, is_sensitive_relpath, safe_resolve_in_workspace, sha256_bytes
 from . import AppContext, ToolDef, ToolError, ToolRegistry
 
 DEFAULT_IGNORE_DIRS = {".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next"}
+_RG_LINE_RE = re.compile(r"^(.*?):(\d+):(.*)$")
 
 
 def _detect_encoding_and_decode(raw: bytes, requested: str = "auto") -> tuple[str, str]:
     if requested and requested != "auto":
-        return requested, raw.decode(requested)
+        try:
+            return requested, raw.decode(requested)
+        except LookupError as exc:
+            raise ToolError("E_INVALID_ARGUMENT", f"不支持的字符编码：{requested}") from exc
+        except UnicodeDecodeError as exc:
+            raise ToolError("E_BINARY_OR_ENCODING", f"无法按 {requested} 解码该文件：{exc}") from exc
     if raw.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig", raw.decode("utf-8-sig")
     try:
@@ -30,6 +37,26 @@ def _detect_encoding_and_decode(raw: bytes, requested: str = "auto") -> tuple[st
             return "gb18030", raw.decode("gb18030")
         except UnicodeDecodeError as exc:
             raise ToolError("E_BINARY_OR_ENCODING", f"无法按 UTF-8 / GB18030 解码该文件：{exc}") from exc
+
+
+def _encode_text(text: str, encoding: str) -> bytes:
+    try:
+        return text.encode(encoding)
+    except LookupError as exc:
+        raise ToolError("E_INVALID_ARGUMENT", f"不支持的字符编码：{encoding}") from exc
+    except UnicodeEncodeError as exc:
+        raise ToolError("E_INVALID_ARGUMENT", f"无法使用编码 {encoding} 编码文本：{exc}") from exc
+
+
+def _safe_resolved_rel(full: Path, root: Path) -> str | None:
+    """确认路径（含符号链接目标）严格位于工作区内，返回标准化相对路径；越界或损坏链接返回 None。"""
+    try:
+        resolved = full.resolve()
+        if not is_path_within(resolved, root):
+            return None
+        return resolved.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
 
 
 def _resolve(args: dict[str, Any], ctx: AppContext, path_key: str = "path") -> tuple[Path, str, Path]:
@@ -75,15 +102,26 @@ def register_tools(registry: ToolRegistry) -> None:
         entries: list[dict[str, Any]] = []
         truncated = False
         for item in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            resolved_rel = _safe_resolved_rel(item, root)
+            if resolved_rel is None:
+                continue
             item_rel = item.relative_to(root).as_posix()
-            if not ctx.config.allow_sensitive_reads and is_sensitive_relpath(item_rel, ctx.config.denied_globs):
+            if not ctx.config.allow_sensitive_reads and (
+                is_sensitive_relpath(item_rel, ctx.config.denied_globs)
+                or is_sensitive_relpath(resolved_rel, ctx.config.denied_globs)
+            ):
+                continue
+            try:
+                is_dir = item.is_dir()
+                size = item.stat().st_size if (not is_dir and item.is_file()) else None
+            except OSError:
                 continue
             entries.append(
                 {
                     "name": item.name,
                     "path": item_rel,
-                    "type": "dir" if item.is_dir() else "file",
-                    "size": item.stat().st_size if item.is_file() else None,
+                    "type": "dir" if is_dir else "file",
+                    "size": size,
                 }
             )
             if len(entries) >= limit:
@@ -95,9 +133,10 @@ def register_tools(registry: ToolRegistry) -> None:
         target, rel, _ = _resolve(args, ctx)
         if not target.is_file():
             raise ToolError("E_NOT_FOUND", f"文件不存在：{rel}")
+        file_size = target.stat().st_size
+        if file_size > ctx.config.max_read_bytes * 4:
+            raise ToolError("E_TOO_LARGE", f"文件过大（{file_size} 字节），请使用 file_search 或命令行读取片段")
         raw = target.read_bytes()
-        if len(raw) > ctx.config.max_read_bytes * 4:
-            raise ToolError("E_TOO_LARGE", f"文件过大（{len(raw)} 字节），请使用 file_search 或命令行读取片段")
         enc, text = _detect_encoding_and_decode(raw, str(args.get("encoding") or "auto"))
         lines = text.splitlines()
         total_lines = len(lines)
@@ -106,6 +145,10 @@ def register_tools(registry: ToolRegistry) -> None:
         end = max(start, min(total_lines, end)) if total_lines else 0
         slice_lines = lines[start - 1 : end] if total_lines else []
         numbered = "\n".join(f"{start + i}: {line}" for i, line in enumerate(slice_lines))
+        truncated = end < total_lines
+        if len(numbered) > ctx.config.max_read_bytes:
+            numbered = numbered[: ctx.config.max_read_bytes]
+            truncated = True
         return {
             "ok": True,
             "path": rel,
@@ -117,7 +160,7 @@ def register_tools(registry: ToolRegistry) -> None:
             "start_line": start if total_lines else 0,
             "end_line": end,
             "content": numbered,
-            "truncated": end < total_lines,
+            "truncated": truncated,
         }
 
     def file_edit(args: dict[str, Any], ctx: AppContext) -> dict[str, Any]:
@@ -162,7 +205,7 @@ def register_tools(registry: ToolRegistry) -> None:
             )
 
         updated = text.replace(old_norm, new_norm) if args.get("replace_all") else text.replace(old_norm, new_norm, 1)
-        out_bytes = updated.encode(enc)
+        out_bytes = _encode_text(updated, enc)
         atomic_write_bytes(target, out_bytes)
         new_hash = sha256_bytes(out_bytes)
         ctx.audit.log("file_edited", path=rel, replacements=count if args.get("replace_all") else 1)
@@ -195,7 +238,7 @@ def register_tools(registry: ToolRegistry) -> None:
             if cur_hash != expected_hash:
                 raise ToolError("E_CONFLICT", "文件哈希不匹配，拒绝覆盖。", extra={"current_hash": cur_hash})
 
-        out_bytes = content.encode(encoding)
+        out_bytes = _encode_text(content, encoding)
         atomic_write_bytes(target, out_bytes)
         new_hash = sha256_bytes(out_bytes)
         ctx.audit.log("file_written", path=rel, size=len(out_bytes))
@@ -213,9 +256,15 @@ def register_tools(registry: ToolRegistry) -> None:
             dirnames[:] = [d for d in sorted(dirnames) if d not in DEFAULT_IGNORE_DIRS]
             for fn in sorted(filenames):
                 full = Path(dirpath) / fn
+                resolved_rel = _safe_resolved_rel(full, root)
+                if resolved_rel is None:
+                    continue
                 rel_ws = full.relative_to(root).as_posix()
                 rel_sub = full.relative_to(base).as_posix()
-                if not ctx.config.allow_sensitive_reads and is_sensitive_relpath(rel_ws, ctx.config.denied_globs):
+                if not ctx.config.allow_sensitive_reads and (
+                    is_sensitive_relpath(rel_ws, ctx.config.denied_globs)
+                    or is_sensitive_relpath(resolved_rel, ctx.config.denied_globs)
+                ):
                     continue
                 if fnmatch.fnmatch(rel_sub, pattern) or fnmatch.fnmatch(fn, pattern):
                     matches.append(rel_ws)
@@ -246,41 +295,53 @@ def register_tools(registry: ToolRegistry) -> None:
             if not case_sensitive:
                 cmd.append("--ignore-case")
             if file_glob_pat:
-                cmd.extend(["--glob", file_glob_pat])
-            for pat in ctx.config.denied_globs:
-                cmd.extend(["--glob", f"!{pat}"])
-            cmd.extend([query, str(base)])
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20,
-                creationflags=0x08000000 if os.name == "nt" else 0,
-            )
+                cmd.append(f"--glob={file_glob_pat}")
+            if not ctx.config.allow_sensitive_reads:
+                for pat in ctx.config.denied_globs:
+                    cmd.append(f"--glob=!{pat}")
+            cmd.extend(["-e", query, "--", "."])
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(base),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ToolError("E_TIMEOUT", "file_search (ripgrep) 执行超时") from exc
+            if proc.returncode == 2:
+                err = (proc.stderr or proc.stdout or "").strip()[:300]
+                raise ToolError("E_INVALID_ARGUMENT", f"搜索表达式无效：{err}")
             results: list[dict[str, Any]] = []
             truncated = False
             for line in proc.stdout.splitlines():
-                parts = line.split(":", 2)
-                if len(parts) < 3:
+                m = _RG_LINE_RE.match(line)
+                if not m:
                     continue
-                fp, ln, txt = parts
-                try:
-                    rel_ws = Path(fp).resolve().relative_to(root).as_posix()
-                except ValueError:
+                fp, ln, txt = m.group(1), m.group(2), m.group(3)
+                cand = Path(fp)
+                full = cand if cand.is_absolute() else (base / cand)
+                resolved_rel = _safe_resolved_rel(full, root)
+                if resolved_rel is None:
                     continue
-                if not ctx.config.allow_sensitive_reads and is_sensitive_relpath(rel_ws, ctx.config.denied_globs):
+                if not ctx.config.allow_sensitive_reads and is_sensitive_relpath(resolved_rel, ctx.config.denied_globs):
                     continue
-                results.append({"path": rel_ws, "line": int(ln) if ln.isdigit() else 0, "text": txt[:300]})
+                results.append({"path": resolved_rel, "line": int(ln), "text": txt[:300]})
                 if len(results) >= limit:
                     truncated = True
                     break
             return {"ok": True, "engine": "ripgrep", "query": query, "matches": results, "truncated": truncated}
 
         flags = 0 if case_sensitive else re.IGNORECASE
-        regex = re.compile(query if use_regex else re.escape(query), flags)
+        try:
+            regex = re.compile(query if use_regex else re.escape(query), flags)
+        except re.error as exc:
+            raise ToolError("E_INVALID_ARGUMENT", f"无效的正则表达式：{exc}") from exc
         results = []
         truncated = False
         targets = [base] if base.is_file() else []
@@ -290,8 +351,14 @@ def register_tools(registry: ToolRegistry) -> None:
                 for fn in sorted(filenames):
                     targets.append(Path(dirpath) / fn)
         for full in targets:
+            resolved_rel = _safe_resolved_rel(full, root)
+            if resolved_rel is None:
+                continue
             rel_ws = full.relative_to(root).as_posix()
-            if not ctx.config.allow_sensitive_reads and is_sensitive_relpath(rel_ws, ctx.config.denied_globs):
+            if not ctx.config.allow_sensitive_reads and (
+                is_sensitive_relpath(rel_ws, ctx.config.denied_globs)
+                or is_sensitive_relpath(resolved_rel, ctx.config.denied_globs)
+            ):
                 continue
             if file_glob_pat and not (fnmatch.fnmatch(full.name, file_glob_pat) or fnmatch.fnmatch(rel_ws, file_glob_pat)):
                 continue
@@ -323,7 +390,7 @@ def register_tools(registry: ToolRegistry) -> None:
         default_ws = args.get("workspace")
         results: list[dict[str, Any]] = []
         total_chars = 0
-        max_total_chars = min(int(args.get("max_total_chars") or 120_000), 250_000)
+        max_total_chars = max(1000, min(int(args.get("max_total_chars") or 120_000), 250_000))
         for item in items:
             if isinstance(item, str):
                 spec: dict[str, Any] = {"path": item}
@@ -387,16 +454,29 @@ def register_tools(registry: ToolRegistry) -> None:
         raw_size = target.stat().st_size
         if raw_size > 20 * 1024 * 1024:
             raise ToolError("E_TOO_LARGE", f"图片过大（{raw_size} 字节）")
-        from PIL import Image
+        from PIL import Image, UnidentifiedImageError
 
-        with Image.open(target) as im:
-            orig_w, orig_h = im.size
-            img = im.convert("RGB")
+        fmt = "PNG" if str(args.get("format") or "jpeg").lower() == "png" else "JPEG"
+        mime = "image/png" if fmt == "PNG" else "image/jpeg"
+        try:
+            with Image.open(target) as im:
+                orig_w, orig_h = im.size
+                has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+                if fmt == "JPEG":
+                    if has_alpha:
+                        rgba = im.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.getchannel("A"))
+                        img = bg
+                    else:
+                        img = im.convert("RGB")
+                else:
+                    img = im.convert("RGBA") if has_alpha else im.convert("RGB")
+        except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
+            raise ToolError("E_INVALID_ARGUMENT", f"无法解析图片文件：{exc}") from exc
         max_w = max(256, min(int(args.get("max_width") or 1024), 1920))
         if img.width > max_w:
             img = img.resize((max_w, max(1, int(img.height * (max_w / img.width)))), Image.Resampling.LANCZOS)
-        fmt = "PNG" if str(args.get("format") or "jpeg").lower() == "png" else "JPEG"
-        mime = "image/png" if fmt == "PNG" else "image/jpeg"
         quality = max(30, min(int(args.get("quality") or 80), 95))
         bio = io.BytesIO()
         if fmt == "JPEG":
@@ -552,6 +632,17 @@ def register_tools(registry: ToolRegistry) -> None:
                     "files": {
                         "type": "array",
                         "description": "字符串路径或 {path, start_line?, end_line?, encoding?, workspace?} 对象列表。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "workspace": {"type": "string"},
+                                "start_line": {"type": "integer"},
+                                "end_line": {"type": "integer"},
+                                "encoding": {"type": "string"},
+                            },
+                            "required": ["path"],
+                        },
                     },
                     "max_total_chars": {"type": "integer"},
                 },
@@ -574,6 +665,19 @@ def register_tools(registry: ToolRegistry) -> None:
                     "edits": {
                         "type": "array",
                         "description": "每项含 path, expected_hash, old_text, new_text（可选 replace_all, workspace）。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "expected_hash": {"type": "string"},
+                                "old_text": {"type": "string"},
+                                "new_text": {"type": "string"},
+                                "replace_all": {"type": "boolean"},
+                                "workspace": {"type": "string"},
+                                "encoding": {"type": "string"},
+                            },
+                            "required": ["path", "expected_hash", "old_text", "new_text"],
+                        },
                     },
                 },
                 "required": ["edits"],

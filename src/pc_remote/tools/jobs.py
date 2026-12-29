@@ -7,6 +7,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -15,29 +16,77 @@ from ..config import AppConfig
 from ..security import atomic_write_json, read_json_or_default, safe_resolve_in_workspace
 from . import AppContext, ToolDef, ToolError, ToolRegistry
 
+_STARTING_GRACE_SEC = 5.0
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.GetOEMCP.argtypes = []
+    _kernel32.GetOEMCP.restype = wintypes.UINT
+
+
+def _windows_oem_encoding() -> str:
+    if os.name == "nt":
+        cp = int(_kernel32.GetOEMCP() or 0)
+        if cp == 936:
+            return "gb18030"
+        if cp > 0:
+            return f"cp{cp}"
+    return "utf-8"
+
 
 def _pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
     if os.name == "nt":
-        import ctypes
-
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             return False
         try:
-            code = ctypes.c_ulong()
-            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            code = wintypes.DWORD()
+            ok = _kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
             return bool(ok and code.value == STILL_ACTIVE)
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            _kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
     except OSError:
         return False
+
+
+def _trim_incomplete_utf8(chunk: bytes) -> bytes:
+    """裁掉末尾被 max_bytes 截断的不完整 UTF-8 多字节序列，防止中文字符跨分片乱码。"""
+    n = len(chunk)
+    if n == 0:
+        return chunk
+    for back in range(1, min(4, n) + 1):
+        b = chunk[n - back]
+        if (b & 0x80) == 0:
+            return chunk
+        if (b & 0xC0) == 0xC0:
+            if (b & 0xE0) == 0xC0:
+                expected = 2
+            elif (b & 0xF0) == 0xE0:
+                expected = 3
+            elif (b & 0xF8) == 0xF0:
+                expected = 4
+            else:
+                return chunk
+            if back < expected:
+                return chunk[: n - back]
+            return chunk
+    return chunk
 
 
 def _read_slice(path: Path, cursor: int, max_bytes: int) -> tuple[str, int, int]:
@@ -48,7 +97,25 @@ def _read_slice(path: Path, cursor: int, max_bytes: int) -> tuple[str, int, int]
     with path.open("rb") as fh:
         fh.seek(start)
         chunk = fh.read(max_bytes)
-    text = chunk.decode("utf-8", errors="replace")
+    if start + len(chunk) < size:
+        trimmed = _trim_incomplete_utf8(chunk)
+        if trimmed:
+            try:
+                return trimmed.decode("utf-8"), start + len(trimmed), size
+            except UnicodeDecodeError:
+                pass
+    try:
+        text = chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        # Windows cmd.exe 在 CREATE_NO_WINDOW 无控制台模式下会按系统 OEM 编码输出
+        oem_enc = _windows_oem_encoding()
+        try:
+            text = chunk.decode(oem_enc)
+        except (LookupError, UnicodeDecodeError):
+            try:
+                text = chunk.decode("gb18030")
+            except UnicodeDecodeError:
+                text = chunk.decode("utf-8", errors="replace")
     return text, start + len(chunk), size
 
 
@@ -57,35 +124,67 @@ class JobManager:
         self.config = config
         self.jobs_dir = config.state_dir / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._procs: dict[str, subprocess.Popen[Any]] = {}
+
+    def _reap_procs(self) -> None:
+        with self._lock:
+            done = [jid for jid, p in self._procs.items() if p.poll() is not None]
+            for jid in done:
+                self._procs.pop(jid, None)
 
     def _meta_path(self, job_id: str) -> Path:
-        if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id:
+        if not job_id or "/" in job_id or "\\" in job_id or ".." in job_id or job_id == ".":
             raise ToolError("E_INVALID_ARGUMENT", f"非法 job_id: {job_id!r}")
         return self.jobs_dir / job_id / "meta.json"
 
     def _load_meta(self, job_id: str) -> dict[str, Any]:
+        self._reap_procs()
         mp = self._meta_path(job_id)
         if not mp.is_file():
             raise ToolError("E_NOT_FOUND", f"任务不存在：{job_id}")
         meta = read_json_or_default(mp, None)
         if not isinstance(meta, dict):
             raise ToolError("E_CORRUPT_STATE", f"任务元数据损坏：{job_id}")
-        if meta.get("status") == "running":
-            alive = _pid_alive(meta.get("child_pid")) or _pid_alive(meta.get("runner_pid"))
-            if not alive and meta.get("exit_code") is None:
-                meta["status"] = "unknown_exited"
-                meta["finished_at"] = meta.get("finished_at") or time.time()
-                atomic_write_json(mp, meta)
+        status = meta.get("status")
+        if status in ("running", "starting"):
+            with self._lock:
+                tracked = self._procs.get(job_id)
+                tracked_alive = tracked is not None and tracked.poll() is None
+            alive = tracked_alive or _pid_alive(meta.get("child_pid")) or _pid_alive(meta.get("runner_pid"))
+            past_grace = (
+                status == "running"
+                or meta.get("runner_pid") is not None
+                or tracked is not None
+                or (time.time() - float(meta.get("created_at") or 0.0)) > _STARTING_GRACE_SEC
+            )
+            if not alive and past_grace and meta.get("exit_code") is None:
+                # 二次读取，避免与 _job_runner 正常收尾写盘发生竞态
+                latest = read_json_or_default(mp, None)
+                if isinstance(latest, dict):
+                    meta = latest
+                if meta.get("status") in ("running", "starting") and meta.get("exit_code") is None:
+                    meta["status"] = "unknown_exited"
+                    meta["finished_at"] = meta.get("finished_at") or time.time()
+                    try:
+                        atomic_write_json(mp, meta)
+                    except OSError:
+                        pass
         return meta
 
     def _prune_old(self) -> None:
         dirs = [d for d in self.jobs_dir.iterdir() if d.is_dir() and (d / "meta.json").is_file()]
         if len(dirs) <= self.config.job_retention_count:
             return
-        dirs.sort(key=lambda d: (d / "meta.json").stat().st_mtime)
+        def _mtime(d: Path) -> float:
+            try:
+                return (d / "meta.json").stat().st_mtime
+            except OSError:
+                return 0.0
+        dirs.sort(key=_mtime)
         for old in dirs[: len(dirs) - self.config.job_retention_count]:
             meta = read_json_or_default(old / "meta.json", {})
-            if meta.get("status") != "running":
+            if meta.get("status") not in ("running", "starting"):
                 shutil.rmtree(old, ignore_errors=True)
 
     def start(
@@ -100,6 +199,7 @@ class JobManager:
     ) -> dict[str, Any]:
         if shell not in ("powershell", "cmd"):
             raise ToolError("E_INVALID_ARGUMENT", "shell 仅支持 powershell 或 cmd")
+        self._reap_procs()
         job_id = f"job_{int(time.time())}_{secrets.token_hex(4)}"
         job_dir = self.jobs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -136,13 +236,20 @@ class JobManager:
             popen_kwargs["start_new_session"] = True
 
         env_proc = os.environ.copy()
+        orig_pypath = env_proc.get("PYTHONPATH")
+        if orig_pypath is None:
+            env_proc["_PC_REMOTE_ORIG_PYTHONPATH_UNSET"] = "1"
+            env_proc.pop("_PC_REMOTE_ORIG_PYTHONPATH", None)
+        else:
+            env_proc["_PC_REMOTE_ORIG_PYTHONPATH"] = orig_pypath
+            env_proc.pop("_PC_REMOTE_ORIG_PYTHONPATH_UNSET", None)
         src_dir = str(Path(__file__).resolve().parents[2])
-        env_proc["PYTHONPATH"] = src_dir + (os.pathsep + env_proc["PYTHONPATH"] if env_proc.get("PYTHONPATH") else "")
+        env_proc["PYTHONPATH"] = src_dir + (os.pathsep + orig_pypath if orig_pypath else "")
         popen_kwargs["env"] = env_proc
 
         proc = subprocess.Popen([sys.executable, "-m", "pc_remote._job_runner", str(job_dir)], **popen_kwargs)
-        meta["runner_pid"] = proc.pid
-        atomic_write_json(job_dir / "meta.json", meta)
+        with self._lock:
+            self._procs[job_id] = proc
 
         deadline = time.time() + max(0, min(wait_ms, 60_000)) / 1000.0
         while time.time() < deadline:
@@ -151,6 +258,15 @@ class JobManager:
                 break
             time.sleep(0.1)
 
+        # 若任务已结束则尽量立即回收 Popen 句柄，避免 ResourceWarning
+        if proc.poll() is None:
+            cur = self._load_meta(job_id)
+            if cur.get("status") not in ("starting", "running"):
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        self._reap_procs()
         self._prune_old()
         return self.logs(job_id, cursor=0, max_bytes=16384)
 
@@ -201,25 +317,45 @@ class JobManager:
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         meta = self._load_meta(job_id)
-        pid = meta.get("child_pid") or meta.get("runner_pid")
+        with self._lock:
+            tracked = self._procs.get(job_id)
+        # 先落盘 canceled，防止杀掉子进程唤醒 _job_runner 后竞态覆盖为 failed
+        meta["status"] = "canceled"
+        meta["finished_at"] = time.time()
+        atomic_write_json(self._meta_path(job_id), meta)
+
+        pids: list[int] = []
+        for candidate in (meta.get("child_pid"), meta.get("runner_pid"), tracked.pid if tracked is not None else None):
+            if candidate and int(candidate) not in pids:
+                pids.append(int(candidate))
+
         killed = False
-        if pid and _pid_alive(pid):
+        for pid in pids:
+            if not _pid_alive(pid):
+                continue
             if os.name == "nt":
                 subprocess.run(
                     ["taskkill", "/PID", str(pid), "/T", "/F"],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=10,
-                    creationflags=0x08000000 if os.name == "nt" else 0,
+                    creationflags=0x08000000,
                 )
             else:
                 import signal
 
-                os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
             killed = True
-        meta["status"] = "canceled"
-        meta["finished_at"] = time.time()
-        atomic_write_json(self._meta_path(job_id), meta)
+
+        if tracked is not None:
+            try:
+                tracked.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            self._reap_procs()
         return {"ok": True, "job_id": job_id, "status": "canceled", "killed": killed}
 
 

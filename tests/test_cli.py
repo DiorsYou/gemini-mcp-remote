@@ -113,3 +113,45 @@ def test_cli_pair_revoke_doctor_from_arbitrary_cwd(tmp_path: Path, monkeypatch, 
     doc = json.loads(capsys.readouterr().out)
     assert doc["ok"] is True
     assert doc["workspaces"][0]["name"] == "ws"
+    assert doc["job_survival_mode"] == "create_no_window"
+
+
+def test_cli_init_fallback_template_and_utf8_stdio_and_audit_tail(tmp_path: Path, monkeypatch):
+    import io
+    from pc_remote.config import load_config
+    from pc_remote.tools.system import _recent_audit_compact
+
+    # 1. 非可编辑安装（_REPO_ROOT 不含 config.example.toml）时 init 必须回退到内嵌安全模板
+    empty_repo = tmp_path / "no_example_repo"
+    target_dir = tmp_path / "fresh_init"
+    empty_repo.mkdir()
+    monkeypatch.setattr(cli, "_REPO_ROOT", empty_repo)
+    assert cli.main(["init", "--dir", str(target_dir)]) == 0
+    cfg_file = target_dir / "config.toml"
+    assert cfg_file.is_file()
+    raw_toml = cfg_file.read_text(encoding="utf-8")
+    assert 'access_level = "read"' in raw_toml
+    assert "desktop_allow_screen_fallback" not in raw_toml
+    # 确认 [[workspaces]] 在末尾，所有顶层字段均可被 tomllib / load_config 正确解析
+    loaded = load_config(cfg_file)
+    assert loaded.access_level == "read"
+    assert loaded.plugins_dir == (target_dir / "plugins").resolve()
+    assert ".env" in loaded.denied_globs
+    assert len(loaded.workspaces) == 1 and loaded.workspaces[0].name == "demo"
+
+    # 2. _configure_utf8_stdio 可将 cp1252 TextIOWrapper 安全切换为 UTF-8，避免英文 Windows 崩溃
+    buf = io.BytesIO()
+    cp1252_stream = io.TextIOWrapper(buf, encoding="cp1252")
+    monkeypatch.setattr(cli.sys, "stdout", cp1252_stream)
+    cli._configure_utf8_stdio()
+    cp1252_stream.write("一次性配对码")
+    cp1252_stream.flush()
+    assert "一次性配对码" in buf.getvalue().decode("utf-8")
+
+    # 3. _recent_audit_compact 对超过 64KiB 的 audit.jsonl 尾部读取只取最新条目
+    big_log = tmp_path / "audit.jsonl"
+    lines = [json.dumps({"ts": i, "event": f"evt_{i}", "pad": "x" * 120}) for i in range(700)]
+    big_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    recent = _recent_audit_compact(big_log, limit=5)
+    assert len(recent) == 5
+    assert recent[0]["event"] == "evt_699"
