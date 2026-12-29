@@ -31,8 +31,9 @@ function Normalize-PathEntry {
 }
 
 function Broadcast-EnvironmentChange {
-    if (-not ('PcRemoteNative.EnvBroadcast' -as [type])) {
-        Add-Type -Namespace 'PcRemoteNative' -Name 'EnvBroadcast' -MemberDefinition @'
+    try {
+        if (-not ('PcRemoteNative.EnvBroadcast' -as [type])) {
+            Add-Type -Namespace 'PcRemoteNative' -Name 'EnvBroadcast' -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
 public static extern System.IntPtr SendMessageTimeout(
     System.IntPtr hWnd,
@@ -44,17 +45,20 @@ public static extern System.IntPtr SendMessageTimeout(
     out System.UIntPtr lpdwResult
 );
 '@
+        }
+        $result = [System.UIntPtr]::Zero
+        [void][PcRemoteNative.EnvBroadcast]::SendMessageTimeout(
+            [System.IntPtr]0xFFFF,
+            0x001A,
+            [System.UIntPtr]::Zero,
+            'Environment',
+            0x0002,
+            1000,
+            [ref]$result
+        )
+    } catch {
+        # 某些安全软件可能拦截动态 Add-Type 编译；注册表 PATH 已写入，新开终端仍正常生效
     }
-    $result = [System.UIntPtr]::Zero
-    [void][PcRemoteNative.EnvBroadcast]::SendMessageTimeout(
-        [System.IntPtr]0xFFFF,
-        0x001A,
-        [System.UIntPtr]::Zero,
-        'Environment',
-        0x0002,
-        1000,
-        [ref]$result
-    )
 }
 
 function Update-UserPath {

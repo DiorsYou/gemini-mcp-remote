@@ -52,35 +52,18 @@ if ($CreateShortcut) {
     return
 }
 
-# Shared Win32 helpers for bringing windows to foreground (used by single-instance guard & Gemini side-window)
-function Ensure-SwitchWin32 {
-    if (-not ('PcRemoteSwitchNative.Win32' -as [type])) {
-        Add-Type -Namespace 'PcRemoteSwitchNative' -Name 'Win32' -MemberDefinition @'
-[System.Runtime.InteropServices.DllImport("user32.dll")]
-public static extern bool ShowWindowAsync(System.IntPtr hWnd, int nCmdShow);
-[System.Runtime.InteropServices.DllImport("user32.dll")]
-public static extern bool SetForegroundWindow(System.IntPtr hWnd);
-[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-public static extern System.IntPtr FindWindow(string lpClassName, string lpWindowName);
-[System.Runtime.InteropServices.DllImport("user32.dll")]
-public static extern bool IsIconic(System.IntPtr hWnd);
-'@
+# Zero-compile window activation via WScript.Shell COM (never invokes csc.exe or writes to %TEMP%)
+function Try-ActivateWindow([object]$Target) {
+    if ($null -eq $Target) { return $false }
+    try {
+        $ws = New-Object -ComObject WScript.Shell
+        return [bool]$ws.AppActivate($Target)
+    } catch {
+        return $false
     }
 }
 
-function Focus-WindowHandle([IntPtr]$hwnd) {
-    if ($hwnd -eq [IntPtr]::Zero) { return $false }
-    Ensure-SwitchWin32
-    if ([PcRemoteSwitchNative.Win32]::IsIconic($hwnd)) {
-        [void][PcRemoteSwitchNative.Win32]::ShowWindowAsync($hwnd, 9)
-    } else {
-        [void][PcRemoteSwitchNative.Win32]::ShowWindowAsync($hwnd, 5)
-    }
-    [void][PcRemoteSwitchNative.Win32]::SetForegroundWindow($hwnd)
-    return $true
-}
-
-# Single-instance guard per config path: if already open, restore & focus existing window and exit
+# Single-instance guard per config path: if already open, focus existing window and exit
 $sha = [System.Security.Cryptography.SHA256]::Create()
 try {
     $cfgKeyBytes = [Text.Encoding]::UTF8.GetBytes($ConfigPath.ToLowerInvariant())
@@ -93,22 +76,19 @@ $createdNew = $false
 $singleMutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
 if (-not $createdNew) {
     try {
-        Ensure-SwitchWin32
-        $hwnd = [IntPtr]::Zero
+        $activated = $false
         $existing = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
             ($_.ProcessId -ne $PID) -and ($_.CommandLine -like '*mcp-switch.ps1*')
         }
         foreach ($p in $existing) {
-            $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
-            if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) {
-                $hwnd = $gp.MainWindowHandle
+            if (Try-ActivateWindow ([int]$p.ProcessId)) {
+                $activated = $true
                 break
             }
         }
-        if ($hwnd -eq [IntPtr]::Zero) {
-            $hwnd = [PcRemoteSwitchNative.Win32]::FindWindow($null, 'PC Remote MCP 开关')
+        if (-not $activated) {
+            [void](Try-ActivateWindow 'PC Remote MCP 开关')
         }
-        [void](Focus-WindowHandle $hwnd)
     } catch {}
     try { $singleMutex.Dispose() } catch {}
     return
@@ -585,7 +565,6 @@ $btnGemini.Dock = 'Fill'
 $btnGemini.Margin = New-Object System.Windows.Forms.Padding(2, 0, 2, 0)
 $btnGemini.Add_Click({
     try {
-        Ensure-SwitchWin32
         $installed = Find-InstalledBrowsers
         $mode = if ($cmbBrowser -and $cmbBrowser.SelectedIndex -ge 0) { $BrowserModes[$cmbBrowser.SelectedIndex] } else { Get-BrowserPref }
 
@@ -621,16 +600,6 @@ $btnGemini.Add_Click({
             return
         }
 
-        # 如果已经开着独立的 "Google Gemini" 无地址栏窗口，直接还原并置前，避免重复多开
-        $existingApp = [PcRemoteSwitchNative.Win32]::FindWindow($null, 'Google Gemini')
-        if ($existingApp -ne [IntPtr]::Zero) {
-            [void](Focus-WindowHandle $existingApp)
-            $lblStatusLine.Text = '已置前现有的 Gemini 独立侧窗'
-            $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
-            Append-Log '检测到已有 Google Gemini 独立侧窗，已将其恢复并置前。'
-            return
-        }
-
         Start-Process -FilePath $targetExe -ArgumentList @('--new-window', '--app=https://gemini.google.com/app')
         $lblStatusLine.Text = "已通过 $targetName 打开 Gemini 独立侧窗（如被遮挡请看任务栏 $targetName 图标）"
         $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
@@ -642,10 +611,7 @@ $btnGemini.Add_Click({
             param($s, $e)
             $s.Stop()
             $s.Dispose()
-            try {
-                $h = [PcRemoteSwitchNative.Win32]::FindWindow($null, 'Google Gemini')
-                if ($h -ne [IntPtr]::Zero) { [void](Focus-WindowHandle $h) }
-            } catch {}
+            [void](Try-ActivateWindow 'Google Gemini')
         })
         $focusTimer.Start()
     } catch {
