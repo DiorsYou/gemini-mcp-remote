@@ -1,0 +1,80 @@
+# pc-remote-mcp
+
+> A Windows 10/11 self-hosted remote MCP (Model Context Protocol) gateway built with Python (`uv`), a zero-dependency VS Code context companion extension, and a Manifest V3 Chromium background-tab extension. Connect it to Google Gemini Web Custom apps over HTTPS (Cloudflare Tunnel or Tailscale Funnel) using Streamable HTTP and OAuth 2.1. Early-stage experimental personal project under the MIT License.
+
+## Overview
+
+- **Repository**: https://github.com/DiorsYou/gemini-mcp-remote
+- **Platform**: Windows 10 / 11, Python 3.11+, `uv`
+- **Transport & Auth**: Streamable HTTP (`/mcp`) over loopback `127.0.0.1:18731` exposed via HTTPS tunnel; OAuth 2.1 with RFC 9728 / RFC 8414 / RFC 7591 (DCR), PKCE S256, 10-minute one-time pairing codes, 2-hour access tokens, 5-minute refresh rotation grace period, cross-process `oauth_state.json` file locking, and instant revocation (`pc-remote revoke`).
+- **Cumulative Access Levels** (`read` < `write` < `project` < `full`; `config.example.toml` defaults to `read`):
+  - `read` (14 tools): `session_bootstrap`, `pc_doctor`, `system_stats`, `workspace_list`, `file_list`, `file_read`, `file_glob`, `file_search`, `file_batch_read`, `file_read_image`, `git_status`, `git_diff`, `git_log`, `vscode_get_context`
+  - `write` (4 tools): `notify_user`, `file_edit`, `file_write`, `file_batch_edit`
+  - `project` (4 tools): `job_run`, `job_list`, `job_logs`, `job_cancel`
+  - `full` (5 tools): `workspace_register`, `browser_bg`, `desktop_lease`, `desktop_observe`, `desktop_act`
+- **Security Boundaries**: Loopback-only HTTP bind with Host-header allowlist; local-only `/ui` dashboard and Kill Switch (rejects any proxy/forwarded headers); workspace sandboxing with `state_dir` and `plugins_dir` mutual exclusion; `denied_globs` sensitive-file filtering across file tools, `git_diff`, and `vscode_get_context`; SHA-256 hashed OAuth state on disk; Cloudflare tunnel token passed via `--token-file`.
+- **Quick Start**:
+  1. `git clone https://github.com/DiorsYou/gemini-mcp-remote.git && cd gemini-mcp-remote`
+  2. `uv sync --extra dev`
+  3. `.\.venv\Scripts\pc-remote.exe init --dir .` and `.\scripts\install-cli.ps1`
+  4. Configure HTTPS tunnel (`.\scripts\start-tunnel-token.ps1`, `.\scripts\start-tunnel-tailscale.ps1`, or `.\scripts\quick-demo.ps1`) and set `public_url` in `config.toml`
+  5. Start via desktop GUI switch (`.\scripts\mcp-switch.ps1 -CreateShortcut`) or Task Scheduler (`.\scripts\install-tasks.ps1`), run `pc-remote pair`, and connect `https://<your-domain>/mcp` in Gemini Custom apps.
+
+## Documentation
+
+- [README (English)](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/README.md): Full overview, architecture, quick start, 27-tool permission matrix, CLI/scripts reference, security model, and disclaimer
+- [Setup & Migration Guide (Chinese)](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/docs/SETUP_AND_MIGRATION.md): Detailed Cloudflare Named Tunnel deployment, GTS root certificate repair, system proxy compatibility, Edge/Chrome bridge, and machine migration guide
+- [Configuration Template](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/config.example.toml): Default `read`-level TOML configuration with `denied_globs`, OAuth redirect allowlist, and `[[workspaces]]`
+- [Package Metadata](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/pyproject.toml): Python dependencies, CLI entry point (`pc-remote`), and pytest config
+- [License](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/LICENSE): MIT License
+
+## Core Source Code
+
+- [MCP Server](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/mcp_server.py): Streamable HTTP `/mcp` router, async tool offloading, `/healthz`, and plugin startup
+- [OAuth 2.1 Layer](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/auth.py): RFC 9728/8414/7591 endpoints, PKCE S256, pairing codes, refresh grace rotation, and cross-process state lock
+- [Security Primitives](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/security.py): Path sandbox (UNC/ADS/symlink/reserved-name checks), `denied_globs` matching, atomic writes, and JSONL audit logger
+- [Configuration Loader](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/config.py): Access level hierarchy, `public_url` validation, and `state_dir`/`plugins_dir` workspace isolation
+- [Local Control Panel](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/local_ui.py): Loopback-only `/ui` dashboard, Kill Switch, session access switching, pairing, and revocation
+- [CLI Entry Point](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/cli.py): `init`, `serve`, `pair`, `revoke`, and `doctor` commands with `config.toml` auto-discovery
+- [Tunnel Supervisor](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/_tunnel_runner.py): Headless Cloudflare Tunnel runner using `--token-file`, Windows system proxy inheritance, IPv4/HTTP2, and log rotation
+- [Gateway Runner](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/_gateway_runner.py): Headless `pythonw.exe` gateway launcher with rotating logs
+- [Detached Job Runner](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/_job_runner.py): Detached `CREATE_NO_WINDOW` command executor with streaming logs and `PYTHONPATH` restoration
+- [Native Messaging Host](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/native_host.py): Loopback TCP bridge between Chromium MV3 extension and local gateway
+
+## Built-in MCP Tools
+
+- [Tool Registry & Plugin Loader](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/__init__.py): Tool definitions, MCP annotations, and isolated Python plugin loading
+- [Workspaces](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/workspace.py): `workspace_list` (`read`) and `workspace_register` (`full`)
+- [Files & Search](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/files.py): Atomic SHA-256 single/batch read & edit, glob, ripgrep/Python search, and image reading
+- [Read-Only Git](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/git_tools.py): `git_status`, `git_diff` (with `denied_globs` exclusions), and `git_log`
+- [VS Code Editor Context](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/editor_context.py): `vscode_get_context` (`read`) reading local `state/vscode_context.json` under workspace and `denied_globs` guardrails
+- [Background Jobs](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/jobs.py): `job_run`, `job_list`, `job_logs` (uses `cursor` and `stderr_cursor`), and `job_cancel`
+- [Browser Bridge](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/browser_bridge.py): `browser_bg` (`full`) loopback TCP server for authorized background Edge/Chrome tabs
+- [Windows UIA Desktop](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/desktop_win.py): `desktop_lease`, `desktop_observe`, and `desktop_act` (`full`) with foreground protection
+- [System & Diagnostics](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/tools/system.py): `session_bootstrap`, `pc_doctor`, `system_stats`, and `notify_user`
+
+## Extensions & Agent Skills
+
+- [VS Code Extension Manifest](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/vscode-extension/package.json): `MCP Sync` status bar toggle, editor/Explorer right-click quote menus, and `Ctrl+Alt+G` shortcut
+- [VS Code Extension Logic](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/vscode-extension/extension.js): Local-only active-window context sync to `state/vscode_context.json` (zero network/API calls)
+- [Chrome/Edge MV3 Manifest](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/chrome-extension/manifest.json): Minimal-permission background-tab extension manifest (no `cookies`, `history`, or `debugger`)
+- [Chrome/Edge MV3 Worker](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/chrome-extension/worker.js): Explicit per-site authorization, muted background-tab control, and sensitive-field filtering
+- [Gemini Skill (Primary)](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/skills/pc-remote-mcp-control/SKILL.md): Tool-usage instructions and prompt-injection guardrails for Gemini
+- [Gemini Custom Instructions (Chinese)](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/skills/gemini-pc-remote-control.md): Chinese system instructions covering all 27 tools
+
+## PowerShell Scripts
+
+- [Desktop GUI Switch](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/mcp-switch.ps1): Pure user-mode WinForms start/stop console, desktop shortcut creator, live PID monitor, and Gemini standalone side-window launcher
+- [CLI Installer](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/install-cli.ps1): Registers user-level `pc-remote` CLI shim on `PATH`
+- [VS Code Extension Installer](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/install-vscode.ps1): Zero-dependency `.vsix` packager and installer
+- [Task Scheduler Installer](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/install-tasks.ps1): Registers user-level headless gateway and tunnel scheduled tasks
+- [Cloudflare Token Tunnel](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/start-tunnel-token.ps1): Interactive token capture and `--token-file` foreground runner
+- [Tailscale Funnel Script](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/start-tunnel-tailscale.ps1): Tailscale Funnel starter with MagicDNS check
+- [Quick Demo Script](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/quick-demo.ps1): One-command Quick Tunnel + pairing + gateway demo
+- [Chrome/Edge Native Host Registration](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/register-chrome.ps1): User-level HKCU Native Messaging registration for Edge and Chrome
+- [End-to-End Self-Test](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/selftest.ps1): Checks `pc-remote doctor`, local `/healthz`, public OAuth metadata, bridges, and running processes
+
+## Optional
+
+- [README (简体中文)](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/README.zh-CN.md): Simplified Chinese documentation in parity with `README.md`
+- [Example Tool Plugin](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/plugins/_example_plugin.py): Reference template for adding custom MCP tools in `plugins/`
