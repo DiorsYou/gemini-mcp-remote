@@ -1,0 +1,85 @@
+{
+  "name": "pc-remote-mcp-vscode",
+  "displayName": "PC Remote MCP Context Sync",
+  "description": "Local-only companion extension for pc-remote-mcp: syncs active file, cursor, selection, open tabs, and diagnostics to a local JSON file, with editor & Explorer right-click menus to quote code to Gemini.",
+  "version": "0.1.0",
+  "publisher": "pc-remote-mcp",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "pcRemoteMcp.quoteToGemini",
+        "title": "MCP: 引用选中代码到 Gemini"
+      },
+      {
+        "command": "pcRemoteMcp.explainSelection",
+        "title": "MCP: 解释选中代码 / 查报错"
+      },
+      {
+        "command": "pcRemoteMcp.quoteResource",
+        "title": "MCP: 引用此文件/目录到 Gemini"
+      },
+      {
+        "command": "pcRemoteMcp.toggleSync",
+        "title": "PC Remote MCP: Pause/Resume Context Sync"
+      },
+      {
+        "command": "pcRemoteMcp.syncNow",
+        "title": "PC Remote MCP: Sync Editor Context Now"
+      },
+      {
+        "command": "pcRemoteMcp.copyPrompt",
+        "title": "PC Remote MCP: Copy Prompt for Current Selection"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "pcRemoteMcp.quoteToGemini",
+          "group": "1_modification@100"
+        },
+        {
+          "command": "pcRemoteMcp.explainSelection",
+          "group": "1_modification@101"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "pcRemoteMcp.quoteResource",
+          "group": "6_copypath@100"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "pcRemoteMcp.quoteToGemini",
+        "key": "ctrl+alt+g",
+        "when": "editorTextFocus"
+      }
+    ],
+    "configuration": {
+      "title": "PC Remote MCP Context Sync",
+      "properties": {
+        "pcRemoteMcp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable syncing local editor context (active file, cursor, selection, diagnostics) to pc-remote-mcp."
+        },
+        "pcRemoteMcp.contextFile": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to vscode_context.json. Leave empty to use state-dir.txt written by scripts/install-vscode.ps1."
+        }
+      }
+    }
+  }
+}

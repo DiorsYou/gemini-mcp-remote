@@ -1,0 +1,30 @@
+# 密钥、令牌与运行时状态（严禁提交到任何仓库，包括私有仓库）
+state/
+config.toml
+tunnel.yml
+state-dir.txt
+com.pc_remote_mcp.browser.json
+cf-tunnel-token.txt
+*-token.txt
+*.token
+*.pem
+*.key
+*.pfx
+*.p12
+.env
+.env.*
+
+# 大体积二进制与本地环境
+bin/
+.venv/
+demo-workspace/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+pytest-of-*/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.DS_Store
+Thumbs.db

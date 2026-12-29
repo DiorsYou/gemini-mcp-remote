@@ -1,0 +1,34 @@
+[project]
+name = "pc-remote-mcp"
+version = "0.1.0"
+description = "Windows 远程 MCP 网关，供 Gemini 网页/手机端 Custom Apps 安全操控本机开发、后台 Chrome/Edge 与 Windows UIA 桌面"
+requires-python = ">=3.11"
+dependencies = [
+    "starlette>=0.41.0",
+    "uvicorn>=0.32.0",
+    "python-multipart>=0.0.12",
+    "pydantic>=2.9.0",
+    "pillow>=11.0.0",
+    "comtypes>=1.4.8; sys_platform == 'win32'",
+    "uiautomation>=2.0.20; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+pc-remote = "pc_remote.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pc_remote"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,62 @@
+# pc-remote-mcp 配置示例
+# 复制为 config.toml（或通过环境变量 / CLI 参数覆盖）
+
+listen_host = "127.0.0.1"
+listen_port = 18731
+
+# 对外暴露的公网 HTTPS 源地址（不要带路径，不要带末尾斜杠）
+# 例如 Tailscale Funnel: "https://your-pc.tailnet.ts.net"
+# 或 Cloudflare Tunnel: "https://mcp.yourdomain.com"
+public_url = "https://example.ts.net"
+
+# 状态目录（保存 OAuth 令牌摘要、任务账本、审计日志、Chrome 桥接凭证）
+# 安全规则：必须位于所有共享工作区目录之外！
+state_dir = "D:/gemini-mcp-remote/state"
+
+# 默认权限等级：read | write | project | full
+# 建议首次调试先用 read，确认链路和边界无误后再按需提升
+access_level = "full"
+
+# 允许 AI 访问的工作区（可配置多个）
+[[workspaces]]
+name = "demo"
+path = "D:/gemini-mcp-remote/demo-workspace"
+host = "local"
+
+# 敏感文件读写拦截规则（匹配文件名或相对路径片段，大小写不敏感）
+denied_globs = [
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.pfx",
+    "*.p12",
+    "id_rsa*",
+    "id_ed25519*",
+    "credentials.json",
+    "secrets.json",
+]
+
+# 允许 OAuth DCR 注册的 HTTPS 回调主机白名单（已内置 Google Gemini 常用回调）
+oauth_redirect_hosts = [
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
+    "vertexaisearch.cloud.google.com",
+]
+
+# 允许本机 http://127.0.0.1 与 http://localhost 回调（便于本地测试）
+allow_loopback_redirect = true
+
+# 单次读取/搜索/日志上限
+max_read_bytes = 524288
+max_file_results = 200
+max_search_matches = 200
+job_retention_count = 200
+
+# 后台桌面操作安全选项
+desktop_overlay_enabled = true
+desktop_allow_screen_fallback = false
+
+# 扩展插件目录（可选，放入自定义 *.py 并实现 register_tools(registry, ctx)）
+plugins_dir = "D:/gemini-mcp-remote/plugins"

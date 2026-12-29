@@ -1,0 +1,992 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+  PC Remote MCP 桌面图形开关（零依赖 WinForms，全异步不阻塞 UI，无需计划任务权限，支持窗口缩放与完整日志）。
+  默认采用纯用户态进程直接启停网关与隧道，避免触发安全软件对脚本注册计划任务的拦截。
+.PARAMETER Config
+  指定 config.toml 路径，默认使用仓库根目录下的 config.toml。
+.PARAMETER CreateShortcut
+  在当前用户桌面创建无黑框快捷方式后退出。
+.PARAMETER ShortcutName
+  桌面快捷方式名称（不含 .lnk），默认 "PC Remote MCP 开关"。
+#>
+[CmdletBinding()]
+param(
+    [string]$Config,
+    [switch]$CreateShortcut,
+    [string]$ShortcutName = 'PC Remote MCP 开关'
+)
+
+$Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$ConfigPath = if ($Config) { $Config } else { Join-Path $Root 'config.toml' }
+$SelftestScript = Join-Path $Root 'scripts\selftest.ps1'
+$PcRemoteExe = Join-Path $Root '.venv\Scripts\pc-remote.exe'
+$PywExe = Join-Path $Root '.venv\Scripts\pythonw.exe'
+$GatewayTask = 'PC Remote MCP Gateway'
+$TunnelTask = 'PC Remote MCP Tunnel'
+
+if ($CreateShortcut) {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $shortcutPath = Join-Path $desktop "$ShortcutName.lnk"
+    $selfScript = $MyInvocation.MyCommand.Path
+    $ws = New-Object -ComObject WScript.Shell
+    $sc = $ws.CreateShortcut($shortcutPath)
+    if (Test-Path -LiteralPath $PywExe -PathType Leaf) {
+        $psArgs = @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $selfScript)
+        if ($Config) { $psArgs += @('-Config', $ConfigPath) }
+        $pyList = ($psArgs | ForEach-Object { "'" + $_.Replace('\', '\\').Replace("'", "\'") + "'" }) -join ','
+        $pyCode = "import subprocess; subprocess.Popen([$pyList], creationflags=0x08000000, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)"
+        $sc.TargetPath = $PywExe
+        $sc.Arguments = "-c `"$pyCode`""
+    } else {
+        $argList = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$selfScript`""
+        if ($Config) { $argList += " -Config `"$ConfigPath`"" }
+        $sc.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        $sc.Arguments = $argList
+    }
+    $sc.WorkingDirectory = $Root
+    $sc.Description = 'PC Remote MCP 图形开关：一键启停网关与 Cloudflare 隧道'
+    $sc.IconLocation = "$env:SystemRoot\System32\imageres.dll,109"
+    $sc.Save()
+    Write-Host "已创建桌面快捷方式: $shortcutPath" -ForegroundColor Green
+    return
+}
+
+# Shared Win32 helpers for bringing windows to foreground (used by single-instance guard & Gemini side-window)
+function Ensure-SwitchWin32 {
+    if (-not ('PcRemoteSwitchNative.Win32' -as [type])) {
+        Add-Type -Namespace 'PcRemoteSwitchNative' -Name 'Win32' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool ShowWindowAsync(System.IntPtr hWnd, int nCmdShow);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr FindWindow(string lpClassName, string lpWindowName);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsIconic(System.IntPtr hWnd);
+'@
+    }
+}
+
+function Focus-WindowHandle([IntPtr]$hwnd) {
+    if ($hwnd -eq [IntPtr]::Zero) { return $false }
+    Ensure-SwitchWin32
+    if ([PcRemoteSwitchNative.Win32]::IsIconic($hwnd)) {
+        [void][PcRemoteSwitchNative.Win32]::ShowWindowAsync($hwnd, 9)
+    } else {
+        [void][PcRemoteSwitchNative.Win32]::ShowWindowAsync($hwnd, 5)
+    }
+    [void][PcRemoteSwitchNative.Win32]::SetForegroundWindow($hwnd)
+    return $true
+}
+
+# Single-instance guard per config path: if already open, restore & focus existing window and exit
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $cfgKeyBytes = [Text.Encoding]::UTF8.GetBytes($ConfigPath.ToLowerInvariant())
+    $cfgHash = ([BitConverter]::ToString($sha.ComputeHash($cfgKeyBytes)) -replace '-', '').Substring(0, 16)
+} finally {
+    $sha.Dispose()
+}
+$mutexName = "Local\PcRemoteMcpSwitch_$cfgHash"
+$createdNew = $false
+$singleMutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+if (-not $createdNew) {
+    try {
+        Ensure-SwitchWin32
+        $hwnd = [IntPtr]::Zero
+        $existing = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
+            ($_.ProcessId -ne $PID) -and ($_.CommandLine -like '*mcp-switch.ps1*')
+        }
+        foreach ($p in $existing) {
+            $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+            if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) {
+                $hwnd = $gp.MainWindowHandle
+                break
+            }
+        }
+        if ($hwnd -eq [IntPtr]::Zero) {
+            $hwnd = [PcRemoteSwitchNative.Win32]::FindWindow($null, 'PC Remote MCP 开关')
+        }
+        [void](Focus-WindowHandle $hwnd)
+    } catch {}
+    try { $singleMutex.Dispose() } catch {}
+    return
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+function Get-ConfigSettings {
+    $url = ''
+    $port = 18731
+    if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+        $text = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
+        if ($text -match '(?m)^\s*public_url\s*=\s*"([^"]+)"') {
+            $url = $Matches[1].TrimEnd('/')
+        }
+        if ($text -match '(?m)^\s*listen_port\s*=\s*(\d+)') {
+            $port = [int]$Matches[1]
+        }
+    }
+    [pscustomobject]@{
+        PublicUrl = $url
+        Port      = $port
+    }
+}
+
+$cfg = Get-ConfigSettings
+$publicUrl = $cfg.PublicUrl
+$listenPort = $cfg.Port
+
+# Background Runspace helpers (never block the WinForms UI thread)
+$script:statusTask = $null
+$script:statusStartedAt = $null
+$script:statusManual = $false
+$script:actionTask = $null
+$script:actionName = ''
+$script:actionStartedAt = $null
+$script:lastPollAt = [DateTime]::MinValue
+$script:closing = $false
+
+function Start-BgTask([scriptblock]$Script, [hashtable]$Params) {
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($Script)
+    foreach ($k in $Params.Keys) {
+        [void]$ps.AddParameter($k, $Params[$k])
+    }
+    $ar = $ps.BeginInvoke()
+    return [pscustomobject]@{ PS = $ps; Async = $ar }
+}
+
+function Dispose-BgTask($task) {
+    if ($null -eq $task) { return }
+    try { $task.PS.Stop() } catch {}
+    try { $task.PS.Dispose() } catch {}
+}
+
+$sbStatus = {
+    param([string]$RootDir, [int]$LauncherPid, [int]$Port)
+    $gwOpen = $false
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
+        if ($iar.AsyncWaitHandle.WaitOne(300, $false) -and $tcp.Connected) {
+            $gwOpen = $true
+        }
+        $tcp.Close()
+    } catch {
+        $gwOpen = $false
+    }
+
+    $cfBin = Join-Path $RootDir 'bin\cloudflared.exe'
+    $filter = "Name='pythonw.exe' OR Name='python.exe' OR Name='cloudflared.exe' OR Name='pc-remote.exe'"
+    $procs = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object {
+        ($_.ProcessId -ne $LauncherPid) -and (
+            ($_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
+            ($_.CommandLine -like '*pc_remote._gateway_runner*') -or
+            ($_.CommandLine -like '*pc_remote._tunnel_runner*') -or
+            ($_.CommandLine -like '*pc_remote.cli*serve*') -or
+            ($_.CommandLine -like '*pc-remote*serve*')
+        )
+    })
+
+    $gwProc = @($procs | Where-Object { $_.CommandLine -like '*pc_remote._gateway_runner*' -or $_.CommandLine -like '*serve*' }).Count -gt 0
+    $tnRunner = @($procs | Where-Object { $_.CommandLine -like '*pc_remote._tunnel_runner*' }).Count -gt 0
+    $cfUp = @($procs | Where-Object { $_.Name -ieq 'cloudflared.exe' }).Count -gt 0
+
+    [pscustomobject]@{
+        GatewayOk     = $gwOpen
+        GatewayProc   = $gwProc
+        TunnelUp      = $cfUp
+        TunnelRunner  = $tnRunner
+        ProcCount     = $procs.Count
+        CheckedAt     = (Get-Date -Format 'HH:mm:ss')
+    }
+}
+
+$sbStart = {
+    param([string]$RootDir, [string]$CfgPath, [string]$PywPath, [int]$Port, [int]$LauncherPid)
+    $details = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $PywPath -PathType Leaf)) {
+        return [pscustomobject]@{ Ok = $false; Msg = "未找到 pythonw.exe: $PywPath (请先在仓库目录运行 uv sync --extra dev)" }
+    }
+    if (-not (Test-Path -LiteralPath $CfgPath -PathType Leaf)) {
+        return [pscustomobject]@{ Ok = $false; Msg = "未找到配置文件: $CfgPath (请先运行 pc-remote init)" }
+    }
+
+    $cfBin = Join-Path $RootDir 'bin\cloudflared.exe'
+    $tokenFile = Join-Path $RootDir 'state\cf-tunnel-token.txt'
+    $filter = "Name='pythonw.exe' OR Name='python.exe' OR Name='cloudflared.exe' OR Name='pc-remote.exe'"
+    $existing = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object {
+        ($_.ProcessId -ne $LauncherPid) -and (
+            ($_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
+            ($_.CommandLine -like '*pc_remote._gateway_runner*') -or
+            ($_.CommandLine -like '*pc_remote._tunnel_runner*') -or
+            ($_.CommandLine -like '*pc_remote.cli*serve*') -or
+            ($_.CommandLine -like '*pc-remote*serve*')
+        )
+    })
+
+    $gwAlready = @($existing | Where-Object { $_.CommandLine -like '*pc_remote._gateway_runner*' -or $_.CommandLine -like '*serve*' }).Count -gt 0
+    $tnAlready = @($existing | Where-Object { $_.CommandLine -like '*pc_remote._tunnel_runner*' -or $_.Name -ieq 'cloudflared.exe' }).Count -gt 0
+
+    # 1. Start Gateway directly as a detached user-mode pythonw process (no Task Scheduler / UAC / AV trigger)
+    if ($gwAlready) {
+        $details.Add('网关进程已在运行，跳过重复启动。')
+    } else {
+        $psiGw = New-Object System.Diagnostics.ProcessStartInfo
+        $psiGw.FileName = $PywPath
+        $psiGw.Arguments = "-m pc_remote._gateway_runner --config `"$CfgPath`""
+        $psiGw.WorkingDirectory = $RootDir
+        $psiGw.UseShellExecute = $false
+        $psiGw.CreateNoWindow = $true
+        $pGw = [System.Diagnostics.Process]::Start($psiGw)
+        if ($pGw) {
+            $details.Add("已启动网关进程 (PID=$($pGw.Id))。")
+            $pGw.Dispose()
+        }
+    }
+
+    # 2. Start Cloudflare Tunnel directly if binary and token exist
+    $hasTunnel = (Test-Path -LiteralPath $cfBin -PathType Leaf) -and (Test-Path -LiteralPath $tokenFile -PathType Leaf)
+    if ($hasTunnel) {
+        if ($tnAlready) {
+            $details.Add('隧道进程已在运行，跳过重复启动。')
+        } else {
+            $psiTn = New-Object System.Diagnostics.ProcessStartInfo
+            $psiTn.FileName = $PywPath
+            $psiTn.Arguments = '-m pc_remote._tunnel_runner'
+            $psiTn.WorkingDirectory = $RootDir
+            $psiTn.UseShellExecute = $false
+            $psiTn.CreateNoWindow = $true
+            $pTn = [System.Diagnostics.Process]::Start($psiTn)
+            if ($pTn) {
+                $details.Add("已启动隧道守护进程 (PID=$($pTn.Id))。")
+                $pTn.Dispose()
+            }
+        }
+    } else {
+        $details.Add('未检测到 bin\cloudflared.exe 或 state\cf-tunnel-token.txt，仅启动了本地网关。')
+    }
+
+    # 3. Wait up to 6s for local gateway port to come up
+    $gwReady = $false
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 400
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $iar = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(250, $false) -and $tcp.Connected) {
+                $gwReady = $true
+            }
+            $tcp.Close()
+        } catch {}
+        if ($gwReady) { break }
+    }
+
+    if (-not $gwReady) {
+        $gwLog = Join-Path $RootDir 'state\gateway.log'
+        $tail = ''
+        if (Test-Path -LiteralPath $gwLog -PathType Leaf) {
+            $tail = (Get-Content -LiteralPath $gwLog -Tail 8 -Encoding UTF8 -ErrorAction SilentlyContinue) -join "`r`n"
+        }
+        $msg = "网关在 6 秒内未监听 127.0.0.1:$Port。`r`n" + ($details -join "`r`n")
+        if ($tail) { $msg += "`r`n--- state\gateway.log 末尾 ---`r`n$tail" }
+        return [pscustomobject]@{ Ok = $false; Msg = $msg }
+    }
+
+    $details.Add("本地网关 127.0.0.1:$Port 已就绪（隧道建立连接约需 3-8 秒）。")
+    return [pscustomobject]@{ Ok = $true; Msg = ($details -join "`r`n") }
+}
+
+$sbStop = {
+    param([string]$RootDir, [int]$LauncherPid, [string]$GwTaskName, [string]$TnTaskName)
+    $notes = New-Object System.Collections.Generic.List[string]
+
+    # Best-effort unregister scheduled tasks only if they exist (never fail stop if AV/UAC blocks Task Scheduler)
+    foreach ($n in @($GwTaskName, $TnTaskName)) {
+        try {
+            $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
+            if ($t) {
+                $t | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop
+                $notes.Add("已卸载计划任务: $n")
+            }
+        } catch {
+            $notes.Add("提示: 计划任务 $n 未能卸载 ($($_.Exception.Message))，如曾安装自启请手动运行 install-tasks.ps1 -Unregister。")
+        }
+    }
+
+    $cfBin = Join-Path $RootDir 'bin\cloudflared.exe'
+    $filter = "Name='pythonw.exe' OR Name='python.exe' OR Name='cloudflared.exe' OR Name='pc-remote.exe'"
+    $procs = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction SilentlyContinue | Where-Object {
+        ($_.ProcessId -ne $LauncherPid) -and (
+            ($_.ExecutablePath -and ($_.ExecutablePath -ieq $cfBin)) -or
+            ($_.CommandLine -like '*pc_remote._gateway_runner*') -or
+            ($_.CommandLine -like '*pc_remote._tunnel_runner*') -or
+            ($_.CommandLine -like '*pc_remote.cli*serve*') -or
+            ($_.CommandLine -like '*pc-remote*serve*')
+        )
+    })
+
+    $killed = 0
+    foreach ($p in $procs) {
+        try {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+            $killed++
+        } catch {}
+    }
+    Start-Sleep -Milliseconds 350
+    $notes.Insert(0, "已停止 MCP 服务（结束 $killed 个后台进程）。")
+    return [pscustomobject]@{ Ok = $true; Msg = ($notes -join "`r`n") }
+}
+
+# Build resizable UI
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'PC Remote MCP 开关'
+$form.StartPosition = 'CenterScreen'
+$form.FormBorderStyle = 'Sizable'
+$form.MaximizeBox = $true
+$form.MinimizeBox = $true
+$form.ClientSize = New-Object System.Drawing.Size(560, 456)
+$form.MinimumSize = New-Object System.Drawing.Size(540, 410)
+$form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+$form.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+
+$lblTitle = New-Object System.Windows.Forms.Label
+$lblTitle.Text = 'pc-remote-mcp 控制台'
+$lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
+$lblTitle.Location = New-Object System.Drawing.Point(20, 14)
+$lblTitle.Size = New-Object System.Drawing.Size(520, 28)
+$lblTitle.Anchor = 'Top, Left, Right'
+$form.Controls.Add($lblTitle)
+
+$lblUrl = New-Object System.Windows.Forms.Label
+$lblUrl.Text = if ($publicUrl) { "端点: $publicUrl/mcp" } else { '端点: 未在 config.toml 配置 public_url' }
+$lblUrl.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 114)
+$lblUrl.Location = New-Object System.Drawing.Point(22, 42)
+$lblUrl.Size = New-Object System.Drawing.Size(516, 20)
+$lblUrl.Anchor = 'Top, Left, Right'
+$form.Controls.Add($lblUrl)
+
+$panel = New-Object System.Windows.Forms.Panel
+$panel.Location = New-Object System.Drawing.Point(20, 68)
+$panel.Size = New-Object System.Drawing.Size(520, 86)
+$panel.BackColor = [System.Drawing.Color]::White
+$panel.BorderStyle = 'FixedSingle'
+$panel.Anchor = 'Top, Left, Right'
+$form.Controls.Add($panel)
+
+$lblGw = New-Object System.Windows.Forms.Label
+$lblGw.Text = "○ 网关 (127.0.0.1:$listenPort)：检测中..."
+$lblGw.Location = New-Object System.Drawing.Point(14, 12)
+$lblGw.Size = New-Object System.Drawing.Size(470, 20)
+$lblGw.Anchor = 'Top, Left, Right'
+$panel.Controls.Add($lblGw)
+
+$lblTn = New-Object System.Windows.Forms.Label
+$lblTn.Text = '○ 隧道 (cloudflared)：检测中...'
+$lblTn.Location = New-Object System.Drawing.Point(14, 34)
+$lblTn.Size = New-Object System.Drawing.Size(470, 20)
+$lblTn.Anchor = 'Top, Left, Right'
+$panel.Controls.Add($lblTn)
+
+$lblProc = New-Object System.Windows.Forms.Label
+$lblProc.Text = '后台进程：检测中...'
+$lblProc.ForeColor = [System.Drawing.Color]::FromArgb(70, 75, 85)
+$lblProc.Location = New-Object System.Drawing.Point(14, 56)
+$lblProc.Size = New-Object System.Drawing.Size(470, 20)
+$lblProc.Anchor = 'Top, Left, Right'
+$panel.Controls.Add($lblProc)
+
+# Primary Start / Stop buttons inside a 2-column TableLayoutPanel so resizing stays even
+$tblPrimary = New-Object System.Windows.Forms.TableLayoutPanel
+$tblPrimary.Location = New-Object System.Drawing.Point(20, 166)
+$tblPrimary.Size = New-Object System.Drawing.Size(520, 44)
+$tblPrimary.ColumnCount = 2
+$tblPrimary.RowCount = 1
+$tblPrimary.Anchor = 'Top, Left, Right'
+[void]$tblPrimary.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+[void]$tblPrimary.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+$form.Controls.Add($tblPrimary)
+
+$btnStart = New-Object System.Windows.Forms.Button
+$btnStart.Text = '启动 MCP'
+$btnStart.Dock = 'Fill'
+$btnStart.Margin = New-Object System.Windows.Forms.Padding(0, 0, 6, 0)
+$btnStart.BackColor = [System.Drawing.Color]::FromArgb(24, 134, 75)
+$btnStart.ForeColor = [System.Drawing.Color]::White
+$btnStart.FlatStyle = 'Flat'
+$btnStart.FlatAppearance.BorderSize = 0
+$btnStart.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+$tblPrimary.Controls.Add($btnStart, 0, 0)
+
+$btnStop = New-Object System.Windows.Forms.Button
+$btnStop.Text = '停止 MCP'
+$btnStop.Dock = 'Fill'
+$btnStop.Margin = New-Object System.Windows.Forms.Padding(6, 0, 0, 0)
+$btnStop.BackColor = [System.Drawing.Color]::FromArgb(200, 56, 56)
+$btnStop.ForeColor = [System.Drawing.Color]::White
+$btnStop.FlatStyle = 'Flat'
+$btnStop.FlatAppearance.BorderSize = 0
+$btnStop.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+$tblPrimary.Controls.Add($btnStop, 1, 0)
+
+# Secondary action bar (5 equal columns)
+$tblTools = New-Object System.Windows.Forms.TableLayoutPanel
+$tblTools.Location = New-Object System.Drawing.Point(20, 220)
+$tblTools.Size = New-Object System.Drawing.Size(520, 34)
+$tblTools.ColumnCount = 5
+$tblTools.RowCount = 1
+$tblTools.Anchor = 'Top, Left, Right'
+for ($c = 0; $c -lt 5; $c++) {
+    [void]$tblTools.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 20)))
+}
+$form.Controls.Add($tblTools)
+
+$btnUi = New-Object System.Windows.Forms.Button
+$btnUi.Text = '打开 /ui'
+$btnUi.Dock = 'Fill'
+$btnUi.Margin = New-Object System.Windows.Forms.Padding(0, 0, 3, 0)
+$btnUi.Enabled = $false
+$btnUi.Add_Click({ Start-Process "http://127.0.0.1:$listenPort/ui" })
+$tblTools.Controls.Add($btnUi, 0, 0)
+
+$PrefsPath = Join-Path $Root 'state\mcp-switch-prefs.json'
+$BrowserModes = @('ask', 'chrome', 'edge', 'default')
+$BrowserLabels = @('每次询问', 'Chrome (独立窗)', 'Edge (独立窗)', '系统默认浏览器')
+$script:suppressBrowserSave = $false
+
+function Get-BrowserPref {
+    try {
+        if (Test-Path -LiteralPath $PrefsPath -PathType Leaf) {
+            $obj = Get-Content -LiteralPath $PrefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $val = [string]$obj.gemini_browser
+            if ($val -in $BrowserModes) { return $val }
+        }
+    } catch {}
+    return 'ask'
+}
+
+function Save-BrowserPref([string]$Mode) {
+    try {
+        $dir = Split-Path -Parent $PrefsPath
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        }
+        $json = (@{ gemini_browser = $Mode } | ConvertTo-Json -Compress)
+        [IO.File]::WriteAllText($PrefsPath, $json, [Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Find-InstalledBrowsers {
+    $chromePath = $null
+    $edgePath = $null
+
+    $chromeCandidates = New-Object System.Collections.Generic.List[string]
+    foreach ($regPath in @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'
+    )) {
+        try {
+            $val = (Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue).'(default)'
+            if ($val) { $chromeCandidates.Add($val.Trim('"')) }
+        } catch {}
+    }
+    foreach ($p in @(
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+    )) { $chromeCandidates.Add($p) }
+    foreach ($c in $chromeCandidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $chromePath = $c; break }
+    }
+
+    $edgeCandidates = New-Object System.Collections.Generic.List[string]
+    foreach ($regPath in @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe'
+    )) {
+        try {
+            $val = (Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue).'(default)'
+            if ($val) { $edgeCandidates.Add($val.Trim('"')) }
+        } catch {}
+    }
+    foreach ($p in @(
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+    )) { $edgeCandidates.Add($p) }
+    foreach ($e in $edgeCandidates) {
+        if ($e -and (Test-Path -LiteralPath $e -PathType Leaf)) { $edgePath = $e; break }
+    }
+
+    [pscustomobject]@{ Chrome = $chromePath; Edge = $edgePath }
+}
+
+function Show-BrowserPickerDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = '选择 Gemini 侧窗浏览器'
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.ClientSize = New-Object System.Drawing.Size(380, 142)
+    $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = "请选择本次打开 Gemini 独立侧窗的浏览器：`r`n（默认每次都可选；如需固定某一个，可在主界面下拉框切换）"
+    $lbl.Location = New-Object System.Drawing.Point(18, 16)
+    $lbl.Size = New-Object System.Drawing.Size(344, 58)
+    $dlg.Controls.Add($lbl)
+
+    $script:pickedBrowser = $null
+    $bChrome = New-Object System.Windows.Forms.Button
+    $bChrome.Text = '使用 Chrome'
+    $bChrome.Location = New-Object System.Drawing.Point(18, 88)
+    $bChrome.Size = New-Object System.Drawing.Size(108, 34)
+    $bChrome.Add_Click({ $script:pickedBrowser = 'chrome'; $dlg.Close() })
+    $dlg.Controls.Add($bChrome)
+
+    $bEdge = New-Object System.Windows.Forms.Button
+    $bEdge.Text = '使用 Edge'
+    $bEdge.Location = New-Object System.Drawing.Point(136, 88)
+    $bEdge.Size = New-Object System.Drawing.Size(108, 34)
+    $bEdge.Add_Click({ $script:pickedBrowser = 'edge'; $dlg.Close() })
+    $dlg.Controls.Add($bEdge)
+
+    $bCancel = New-Object System.Windows.Forms.Button
+    $bCancel.Text = '取消'
+    $bCancel.Location = New-Object System.Drawing.Point(254, 88)
+    $bCancel.Size = New-Object System.Drawing.Size(108, 34)
+    $bCancel.Add_Click({ $script:pickedBrowser = $null; $dlg.Close() })
+    $dlg.Controls.Add($bCancel)
+
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+    return $script:pickedBrowser
+}
+
+function Set-SelectedBrowserMode([string]$Mode) {
+    $idx = [Array]::IndexOf($BrowserModes, $Mode)
+    if ($idx -lt 0) { $idx = 0 }
+    $script:suppressBrowserSave = $true
+    try {
+        if ($cmbBrowser) { $cmbBrowser.SelectedIndex = $idx }
+    } finally {
+        $script:suppressBrowserSave = $false
+    }
+    Save-BrowserPref $Mode
+}
+
+$btnGemini = New-Object System.Windows.Forms.Button
+$btnGemini.Text = 'Gemini 侧窗'
+$btnGemini.Dock = 'Fill'
+$btnGemini.Margin = New-Object System.Windows.Forms.Padding(2, 0, 2, 0)
+$btnGemini.Add_Click({
+    try {
+        Ensure-SwitchWin32
+        $installed = Find-InstalledBrowsers
+        $mode = if ($cmbBrowser -and $cmbBrowser.SelectedIndex -ge 0) { $BrowserModes[$cmbBrowser.SelectedIndex] } else { Get-BrowserPref }
+
+        if ($mode -eq 'ask') {
+            if ($installed.Chrome -and $installed.Edge) {
+                $picked = Show-BrowserPickerDialog
+                if (-not $picked) { return }
+                $mode = $picked
+            } elseif ($installed.Chrome) {
+                $mode = 'chrome'
+            } elseif ($installed.Edge) {
+                $mode = 'edge'
+            } else {
+                $mode = 'default'
+            }
+        }
+
+        if ($mode -eq 'default') {
+            Start-Process 'https://gemini.google.com/app'
+            $lblStatusLine.Text = '已用系统默认浏览器打开 Gemini'
+            $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
+            Append-Log '已按选择使用系统默认浏览器打开 https://gemini.google.com/app。'
+            return
+        }
+
+        $targetExe = if ($mode -eq 'chrome') { $installed.Chrome } else { $installed.Edge }
+        $targetName = if ($mode -eq 'chrome') { 'Chrome' } else { 'Edge' }
+
+        if (-not $targetExe) {
+            $lblStatusLine.Text = "未检测到 $targetName，请在下方下拉框切换浏览器"
+            $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
+            Append-Log "未在本机找到 $targetName 可执行文件，请在右侧下拉框改选其他浏览器。"
+            return
+        }
+
+        # 如果已经开着独立的 "Google Gemini" 无地址栏窗口，直接还原并置前，避免重复多开
+        $existingApp = [PcRemoteSwitchNative.Win32]::FindWindow($null, 'Google Gemini')
+        if ($existingApp -ne [IntPtr]::Zero) {
+            [void](Focus-WindowHandle $existingApp)
+            $lblStatusLine.Text = '已置前现有的 Gemini 独立侧窗'
+            $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
+            Append-Log '检测到已有 Google Gemini 独立侧窗，已将其恢复并置前。'
+            return
+        }
+
+        Start-Process -FilePath $targetExe -ArgumentList @('--new-window', '--app=https://gemini.google.com/app')
+        $lblStatusLine.Text = "已通过 $targetName 打开 Gemini 独立侧窗（如被遮挡请看任务栏 $targetName 图标）"
+        $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
+        Append-Log "已通过 $targetName 启动 Gemini 独立应用窗口（--new-window --app=...）：$targetExe"
+
+        $focusTimer = New-Object System.Windows.Forms.Timer
+        $focusTimer.Interval = 900
+        $focusTimer.Add_Tick({
+            param($s, $e)
+            $s.Stop()
+            $s.Dispose()
+            try {
+                $h = [PcRemoteSwitchNative.Win32]::FindWindow($null, 'Google Gemini')
+                if ($h -ne [IntPtr]::Zero) { [void](Focus-WindowHandle $h) }
+            } catch {}
+        })
+        $focusTimer.Start()
+    } catch {
+        $lblStatusLine.Text = '打开 Gemini 侧窗失败（详情见上方日志）'
+        $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
+        Append-Log "打开 Gemini 侧窗失败：$($_.Exception.Message)"
+    }
+})
+$tblTools.Controls.Add($btnGemini, 1, 0)
+
+$btnPair = New-Object System.Windows.Forms.Button
+$btnPair.Text = '生成配对码'
+$btnPair.Dock = 'Fill'
+$btnPair.Margin = New-Object System.Windows.Forms.Padding(2, 0, 2, 0)
+$btnPair.Add_Click({
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+        '-NoExit', '-NoProfile', '-Command',
+        "& '$PcRemoteExe' pair --config '$ConfigPath'"
+    )
+})
+$tblTools.Controls.Add($btnPair, 2, 0)
+
+$btnTest = New-Object System.Windows.Forms.Button
+$btnTest.Text = '公网自检'
+$btnTest.Dock = 'Fill'
+$btnTest.Margin = New-Object System.Windows.Forms.Padding(2, 0, 2, 0)
+$btnTest.Add_Click({
+    $testArgs = @(
+        '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', "`"$SelftestScript`"",
+        '-Config', "`"$ConfigPath`""
+    )
+    if ($publicUrl) { $testArgs += @('-PublicUrl', "`"$publicUrl`"") }
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $testArgs
+})
+$tblTools.Controls.Add($btnTest, 3, 0)
+
+$btnRefresh = New-Object System.Windows.Forms.Button
+$btnRefresh.Text = '刷新状态'
+$btnRefresh.Dock = 'Fill'
+$btnRefresh.Margin = New-Object System.Windows.Forms.Padding(3, 0, 0, 0)
+$tblTools.Controls.Add($btnRefresh, 4, 0)
+
+# Log header + browser preference selector + copy button
+$lblLogHeader = New-Object System.Windows.Forms.Label
+$lblLogHeader.Text = '运行日志与错误详情：'
+$lblLogHeader.ForeColor = [System.Drawing.Color]::FromArgb(80, 86, 98)
+$lblLogHeader.Location = New-Object System.Drawing.Point(20, 267)
+$lblLogHeader.Size = New-Object System.Drawing.Size(150, 20)
+$lblLogHeader.Anchor = 'Top, Left'
+$form.Controls.Add($lblLogHeader)
+
+$lblBrowserPref = New-Object System.Windows.Forms.Label
+$lblBrowserPref.Text = '侧窗浏览器:'
+$lblBrowserPref.ForeColor = [System.Drawing.Color]::FromArgb(80, 86, 98)
+$lblBrowserPref.Location = New-Object System.Drawing.Point(216, 267)
+$lblBrowserPref.Size = New-Object System.Drawing.Size(74, 20)
+$lblBrowserPref.Anchor = 'Top, Right'
+$form.Controls.Add($lblBrowserPref)
+
+$cmbBrowser = New-Object System.Windows.Forms.ComboBox
+$cmbBrowser.DropDownStyle = 'DropDownList'
+$cmbBrowser.Location = New-Object System.Drawing.Point(292, 263)
+$cmbBrowser.Size = New-Object System.Drawing.Size(160, 24)
+$cmbBrowser.Anchor = 'Top, Right'
+foreach ($label in $BrowserLabels) { [void]$cmbBrowser.Items.Add($label) }
+$initMode = Get-BrowserPref
+$initIdx = [Array]::IndexOf($BrowserModes, $initMode)
+$cmbBrowser.SelectedIndex = if ($initIdx -ge 0) { $initIdx } else { 0 }
+$cmbBrowser.Add_SelectedIndexChanged({
+    if ($script:suppressBrowserSave) { return }
+    if ($cmbBrowser.SelectedIndex -ge 0) {
+        $m = $BrowserModes[$cmbBrowser.SelectedIndex]
+        Save-BrowserPref $m
+        Append-Log "已记住本机侧窗浏览器：$($BrowserLabels[$cmbBrowser.SelectedIndex])"
+    }
+})
+$form.Controls.Add($cmbBrowser)
+
+$btnCopy = New-Object System.Windows.Forms.Button
+$btnCopy.Text = '复制信息'
+$btnCopy.Location = New-Object System.Drawing.Point(460, 262)
+$btnCopy.Size = New-Object System.Drawing.Size(80, 25)
+$btnCopy.Anchor = 'Top, Right'
+$form.Controls.Add($btnCopy)
+
+# Resizable, scrollable, copyable multiline log box
+$txtLog = New-Object System.Windows.Forms.TextBox
+$txtLog.Multiline = $true
+$txtLog.ReadOnly = $true
+$txtLog.WordWrap = $true
+$txtLog.ScrollBars = 'Vertical'
+$txtLog.BackColor = [System.Drawing.Color]::White
+$txtLog.ForeColor = [System.Drawing.Color]::FromArgb(30, 35, 45)
+$txtLog.Font = New-Object System.Drawing.Font('Consolas', 9)
+$txtLog.Location = New-Object System.Drawing.Point(20, 294)
+$txtLog.Size = New-Object System.Drawing.Size(520, 124)
+$txtLog.Anchor = 'Top, Bottom, Left, Right'
+$form.Controls.Add($txtLog)
+
+$lblStatusLine = New-Object System.Windows.Forms.Label
+$lblStatusLine.Text = '就绪'
+$lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 114)
+$lblStatusLine.Location = New-Object System.Drawing.Point(20, 426)
+$lblStatusLine.Size = New-Object System.Drawing.Size(520, 20)
+$lblStatusLine.Anchor = 'Bottom, Left, Right'
+$form.Controls.Add($lblStatusLine)
+
+function Append-Log([string]$Text) {
+    if (-not $Text) { return }
+    $ts = Get-Date -Format 'HH:mm:ss'
+    $entry = "[$ts] $Text"
+    if ($txtLog.TextLength -gt 0) {
+        $txtLog.AppendText("`r`n$entry")
+    } else {
+        $txtLog.Text = $entry
+    }
+    $txtLog.SelectionStart = $txtLog.TextLength
+    $txtLog.ScrollToCaret()
+}
+
+$btnCopy.Add_Click({
+    if ($txtLog.Text) {
+        try {
+            [System.Windows.Forms.Clipboard]::SetText($txtLog.Text)
+            $lblStatusLine.Text = '已复制信息到剪贴板 (' + (Get-Date -Format 'HH:mm:ss') + ')'
+            $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
+        } catch {}
+    }
+})
+
+function Apply-Status($st, [bool]$isManual) {
+    if ($null -eq $st) {
+        if ($isManual) {
+            $lblStatusLine.Text = '刷新失败：未能读取状态'
+            $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
+        }
+        return
+    }
+    if ($st.GatewayOk) {
+        $lblGw.Text = "● 网关 (127.0.0.1:$listenPort)：运行中"
+        $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(20, 130, 65)
+    } elseif ($st.GatewayProc) {
+        $lblGw.Text = "◐ 网关 (127.0.0.1:$listenPort)：启动中..."
+        $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(190, 110, 20)
+    } else {
+        $lblGw.Text = "○ 网关 (127.0.0.1:$listenPort)：已停止"
+        $lblGw.ForeColor = [System.Drawing.Color]::FromArgb(165, 50, 50)
+    }
+
+    if ($st.TunnelUp) {
+        $lblTn.Text = '● 隧道 (cloudflared)：运行中'
+        $lblTn.ForeColor = [System.Drawing.Color]::FromArgb(20, 130, 65)
+    } elseif ($st.TunnelRunner) {
+        $lblTn.Text = '◐ 隧道 (cloudflared)：连接/重连中...'
+        $lblTn.ForeColor = [System.Drawing.Color]::FromArgb(190, 110, 20)
+    } else {
+        $lblTn.Text = '○ 隧道 (cloudflared)：已停止'
+        $lblTn.ForeColor = [System.Drawing.Color]::FromArgb(165, 50, 50)
+    }
+
+    $lblProc.Text = "运行模式：纯用户态后台进程（关联进程数: $($st.ProcCount)，检测时间: $($st.CheckedAt)）"
+    $btnUi.Enabled = [bool]$st.GatewayOk
+
+    if ($isManual) {
+        $gwLabel = if ($st.GatewayOk) { '运行中' } else { '已停止' }
+        $tnLabel = if ($st.TunnelUp) { '运行中' } else { '已停止' }
+        $lblStatusLine.Text = "状态已刷新 ($($st.CheckedAt))：网关 $gwLabel / 隧道 $tnLabel"
+        $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
+        Append-Log "刷新状态：网关=$gwLabel，隧道=$tnLabel，后台进程数=$($st.ProcCount)"
+    }
+}
+
+function Set-Busy([bool]$busy) {
+    $btnStart.Enabled = -not $busy
+    $btnStop.Enabled = -not $busy
+    $btnRefresh.Enabled = -not $busy
+}
+
+function Trigger-StatusPoll([bool]$manual = $false) {
+    if ($script:closing) { return }
+    if ($null -ne $script:statusTask) {
+        if ($manual) { $script:statusManual = $true }
+        return
+    }
+    $script:lastPollAt = Get-Date
+    $script:statusStartedAt = Get-Date
+    $script:statusManual = $manual
+    if ($manual) {
+        $btnRefresh.Enabled = $false
+        $lblStatusLine.Text = '正在刷新状态...'
+        $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(40, 90, 180)
+    }
+    $script:statusTask = Start-BgTask $sbStatus @{
+        RootDir     = $Root
+        LauncherPid = $PID
+        Port        = $listenPort
+    }
+}
+
+$btnStart.Add_Click({
+    if ($null -ne $script:actionTask) { return }
+    Set-Busy $true
+    $script:actionName = '启动 MCP'
+    $script:actionStartedAt = Get-Date
+    $lblStatusLine.Text = '正在启动 MCP...'
+    $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(40, 90, 180)
+    Append-Log '开始启动 MCP（纯用户态静默后台启动）...'
+    $script:actionTask = Start-BgTask $sbStart @{
+        RootDir     = $Root
+        CfgPath     = $ConfigPath
+        PywPath     = $PywExe
+        Port        = $listenPort
+        LauncherPid = $PID
+    }
+})
+
+$btnStop.Add_Click({
+    if ($null -ne $script:actionTask) { return }
+    Set-Busy $true
+    $script:actionName = '停止 MCP'
+    $script:actionStartedAt = Get-Date
+    $lblStatusLine.Text = '正在停止 MCP...'
+    $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(180, 90, 20)
+    Append-Log '开始停止 MCP...'
+    $script:actionTask = Start-BgTask $sbStop @{
+        RootDir     = $Root
+        LauncherPid = $PID
+        GwTaskName  = $GatewayTask
+        TnTaskName  = $TunnelTask
+    }
+})
+
+$btnRefresh.Add_Click({
+    Trigger-StatusPoll $true
+})
+
+# Fast non-blocking UI pump timer (200ms) with timeout guard on status polls
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 200
+$timer.Add_Tick({
+    if ($script:closing) { return }
+
+    # 1. Check completed start/stop action
+    if ($null -ne $script:actionTask) {
+        if ($script:actionTask.Async.IsCompleted) {
+            $res = $null
+            $errMsg = $null
+            try {
+                $out = $script:actionTask.PS.EndInvoke($script:actionTask.Async)
+                if ($out -and $out.Count -gt 0) { $res = $out[$out.Count - 1] }
+                if (-not $res -and $script:actionTask.PS.Streams.Error.Count -gt 0) {
+                    $errMsg = ($script:actionTask.PS.Streams.Error | Out-String).Trim()
+                }
+            } catch {
+                $errMsg = $_.Exception.Message
+            } finally {
+                Dispose-BgTask $script:actionTask
+                $script:actionTask = $null
+            }
+            Set-Busy $false
+            if ($errMsg) {
+                $lblStatusLine.Text = "$($script:actionName) 失败（详情见上方日志）"
+                $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
+                Append-Log "$($script:actionName) 失败：`r`n$errMsg"
+            } elseif ($res) {
+                $firstLine = ($res.Msg -split "`r?`n")[0]
+                $lblStatusLine.Text = $firstLine
+                $lblStatusLine.ForeColor = if ($res.Ok) {
+                    [System.Drawing.Color]::FromArgb(20, 125, 65)
+                } else {
+                    [System.Drawing.Color]::Firebrick
+                }
+                Append-Log $res.Msg
+            }
+            $script:lastPollAt = [DateTime]::MinValue
+            Trigger-StatusPoll $false
+        } else {
+            $secs = [int]((Get-Date) - $script:actionStartedAt).TotalSeconds
+            $lblStatusLine.Text = "正在$($script:actionName)... (${secs}s)"
+        }
+    }
+
+    # 2. Check completed (or timed-out) status poll
+    if ($null -ne $script:statusTask) {
+        $elapsed = ((Get-Date) - $script:statusStartedAt).TotalSeconds
+        if ($script:statusTask.Async.IsCompleted) {
+            $st = $null
+            $wasManual = $script:statusManual
+            try {
+                $out = $script:statusTask.PS.EndInvoke($script:statusTask.Async)
+                if ($out -and $out.Count -gt 0) { $st = $out[$out.Count - 1] }
+            } catch {
+                $st = $null
+            } finally {
+                Dispose-BgTask $script:statusTask
+                $script:statusTask = $null
+                $script:statusManual = $false
+            }
+            if ($null -eq $script:actionTask) { $btnRefresh.Enabled = $true }
+            Apply-Status $st $wasManual
+        } elseif ($elapsed -ge 8) {
+            # Timeout guard: never let a stuck WMI query freeze future refreshes
+            $wasManual = $script:statusManual
+            Dispose-BgTask $script:statusTask
+            $script:statusTask = $null
+            $script:statusManual = $false
+            if ($null -eq $script:actionTask) { $btnRefresh.Enabled = $true }
+            if ($wasManual) {
+                $lblStatusLine.Text = '状态检测超时 (8s)，已自动复位，可重试'
+                $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
+                Append-Log '状态检测超时 (8s)，已自动复位。'
+            }
+        }
+    }
+
+    # 3. Periodic poll every 3s when idle
+    if ($null -eq $script:actionTask -and $null -eq $script:statusTask) {
+        if (((Get-Date) - $script:lastPollAt).TotalSeconds -ge 3) {
+            Trigger-StatusPoll $false
+        }
+    }
+})
+
+$form.Add_Shown({
+    Append-Log "就绪。配置文件: $ConfigPath"
+    Trigger-StatusPoll $false
+    $timer.Start()
+})
+$form.Add_FormClosing({
+    $script:closing = $true
+    $timer.Stop()
+    Dispose-BgTask $script:statusTask
+    Dispose-BgTask $script:actionTask
+    $script:statusTask = $null
+    $script:actionTask = $null
+})
+
+try {
+    [void]$form.ShowDialog()
+} finally {
+    try { $singleMutex.ReleaseMutex() } catch {}
+    try { $singleMutex.Dispose() } catch {}
+}

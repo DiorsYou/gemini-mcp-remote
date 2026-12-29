@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>pc-remote-mcp</title>
+<style>
+  body { width: 310px; margin: 0; padding: 18px; font: 14px/1.6 system-ui, sans-serif; color:#1c2530; }
+  h1 { font-size: 17px; margin: 0; }
+  p { margin: 10px 0; font-size: 13px; color:#334155; }
+  #site { display:block; padding:9px 10px; border-radius:6px; background:#edf6f5; overflow-wrap:anywhere; font-size:13px; }
+  #state { color:#0f766e; font-size:13px; overflow-wrap:anywhere; }
+  button { font:inherit; font-weight:600; width:100%; margin-top:8px; padding:9px; border-radius:8px; border:none; color:#fff; background:#0f766e; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #stop { background:#fee2e2; color:#991b1b; }
+</style>
+</head>
+<body>
+<h1>pc-remote-mcp 后台扩展</h1>
+<p id="state" role="status">正在读取状态…</p>
+<strong id="site"></strong>
+<p>允许后，AI 仅能以当前登录态在该网站的<strong>后台静音标签页</strong>读取和操作内容（跳过密码/验证码/银行卡输入框），选中标签页即接管。</p>
+<button id="allow" disabled>允许当前网站并连接</button>
+<button id="stop">停止全部操作并撤销授权</button>
+<script src="popup.js"></script>
+</body>
+</html>

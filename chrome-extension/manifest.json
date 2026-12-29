@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "pc-remote-mcp · 后台标签页",
+  "version": "0.1.0",
+  "minimum_chrome_version": "106",
+  "description": "仅在你手动授权的 HTTPS 网站上为 AI 新建静音后台标签页。不读 Cookie、不抢焦点，切入即接管。",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "optional_host_permissions": ["https://*/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "pc-remote-mcp"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "incognito": "not_allowed"
+}
