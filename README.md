@@ -108,6 +108,13 @@ For detailed Cloudflare Tunnel setup and Windows troubleshooting (such as root c
 
 Choose whichever mode fits your workflow:
 
+- **Desktop GUI switch (on-demand start/stop, no Task Scheduler required):**
+  ```powershell
+  .\scripts\mcp-switch.ps1 -CreateShortcut
+  # Optional custom desktop icon name:
+  .\scripts\mcp-switch.ps1 -CreateShortcut -ShortcutName "MCP Switch"
+  ```
+  Places a zero-flash shortcut on your Desktop. Double-click it to open a resizable, single-instance WinForms panel that starts/stops the gateway and Cloudflare Tunnel as pure user-mode background processes (remains running after closing the window), opens a standalone Chrome/Edge Gemini side window, launches `/ui`, generates pairing codes, and runs self-tests.
 - **Background auto-start via Task Scheduler (headless, user-level):**
   ```powershell
   .\scripts\install-tasks.ps1
@@ -115,11 +122,6 @@ Choose whichever mode fits your workflow:
   .\scripts\install-tasks.ps1 -Unregister
   ```
   Registers `PC Remote MCP Gateway` (and `PC Remote MCP Tunnel` when `bin\cloudflared.exe` + `state\cf-tunnel-token.txt` exist), writing timestamped logs to `state\gateway.log` and `state\tunnel.log`.
-- **Desktop GUI switch (on-demand start/stop):**
-  ```powershell
-  .\scripts\mcp-switch.ps1 -CreateShortcut
-  ```
-  Creates a silent desktop shortcut that opens a lightweight WinForms panel to start/stop both services, check status, open `/ui`, generate pairing codes, and run self-tests.
 - **Foreground terminal mode (debugging):**
   ```powershell
   .\scripts\start-gateway.ps1

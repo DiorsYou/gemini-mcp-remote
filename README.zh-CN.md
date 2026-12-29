@@ -108,6 +108,13 @@ Cloudflare Tunnel 详细配置与 Windows 常见问题（如根证书与系统�
 
 按使用习惯任选其一：
 
+- **桌面一键图形开关（按需随时启停，无需注册计划任务）：**
+  ```powershell
+  .\scripts\mcp-switch.ps1 -CreateShortcut
+  # 可选自定义桌面图标名称：
+  .\scripts\mcp-switch.ps1 -CreateShortcut -ShortcutName "MCP 开关"
+  ```
+  在桌面生成无黑框快捷方式，双击弹出可缩放、单实例的 WinForms 面板：以纯用户态后台进程一键启停网关与 Cloudflare 隧道（关闭开关窗口后服务仍保持后台运行，不触发安全软件对计划任务的拦截），并集成 Chrome/Edge Gemini 独立侧窗、打开 `/ui`、生成配对码和公网自检。
 - **Windows 计划任务后台自启（无黑框、普通用户权限）：**
   ```powershell
   .\scripts\install-tasks.ps1
@@ -115,11 +122,6 @@ Cloudflare Tunnel 详细配置与 Windows 常见问题（如根证书与系统�
   .\scripts\install-tasks.ps1 -Unregister
   ```
   自动注册 `PC Remote MCP Gateway`（若检测到 `bin\cloudflared.exe` 和 `state\cf-tunnel-token.txt`，同时注册 `PC Remote MCP Tunnel`），带时间戳日志输出至 `state\gateway.log` 与 `state\tunnel.log`。
-- **桌面图形开关（适合按需随时启停）：**
-  ```powershell
-  .\scripts\mcp-switch.ps1 -CreateShortcut
-  ```
-  在桌面生成无黑框快捷方式，双击弹出轻量 WinForms 面板，支持一键启停网关与隧道、查看状态、打开 `/ui`、生成配对码和公网自检。
 - **前台终端运行（适合排查调试）：**
   ```powershell
   .\scripts\start-gateway.ps1
