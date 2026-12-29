@@ -1,6 +1,6 @@
 # pc-remote-mcp
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [llms.txt](llms.txt)
 
 A Windows remote MCP (Model Context Protocol) gateway built with Python (`uv`) and a Manifest V3 Chromium extension. Connect it to Google Gemini **Custom apps** over HTTPS to let Gemini inspect and edit local code, run detached background jobs, interact with explicitly authorized Edge/Chrome background tabs, and observe or operate non-foreground Windows UIA windows.
 

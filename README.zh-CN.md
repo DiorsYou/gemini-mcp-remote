@@ -1,6 +1,6 @@
 # pc-remote-mcp
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [llms.txt](llms.txt)
 
 基于 Python (`uv`) 与 Manifest V3 Chromium 扩展构建的 Windows 远程 MCP（Model Context Protocol）网关。通过 HTTPS 接入 Google Gemini **Custom apps（自定义应用）**，让 Gemini 在可控权限边界内读写本机代码、运行脱离请求的后台任务、静默操作已手动授权的 Edge / Chrome 后台标签页以及 Windows 非前台 UIA 窗口。
 
