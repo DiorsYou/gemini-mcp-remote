@@ -460,7 +460,8 @@ $sbTile = {
         [string]$Browser,
         [string]$Account,
         [string]$BrowserProfile,
-        [bool]$NoLaunch
+        [bool]$NoLaunch,
+        [bool]$Linked
     )
 
     if (-not $PythonExe -or -not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
@@ -495,6 +496,11 @@ $sbTile = {
     }
     if ($NoLaunch) {
         $argList.Add('--no-launch')
+    }
+    if ($Linked) {
+        $argList.Add('--linked')
+    } else {
+        $argList.Add('--no-linked')
     }
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -545,7 +551,11 @@ $sbTile = {
     }
     if ($res.ok) {
         $summary = if ($placedParts.Count -gt 0) { $placedParts.ToArray() -join ' | ' } else { '完成' }
-        $lines.Add("已并排 [$($res.layout_label)] ($($res.ratio))：$summary")
+        $linkTag = if ($res.linked_active) { ' [联动铺满已开启]' } else { '' }
+        $lines.Add("已并排 [$($res.layout_label)] ($($res.ratio))：$summary$linkTag")
+        if ($res.linked_active) {
+            $lines.Add('联动铺满守护已启动：拖动窗口交界边将自动填满屏幕，关闭任一窗口后自动结束。')
+        }
     } else {
         $errText = if ($res.error) { [string]$res.error } else { '未找到可排版的窗口' }
         $lines.Add("并排工作台未完成：$errText")
@@ -697,6 +707,7 @@ function Get-SwitchPrefs {
     $profile = ''
     $tileLayout = 'vscode_gemini'
     $tileRatio = ''
+    $tileLinked = $false
     try {
         if (Test-Path -LiteralPath $PrefsPath -PathType Leaf) {
             $obj = Get-Content -LiteralPath $PrefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -718,6 +729,9 @@ function Get-SwitchPrefs {
             if ($obj.PSObject.Properties['tile_ratio'] -and $null -ne $obj.tile_ratio) {
                 $tileRatio = ([string]$obj.tile_ratio).Trim()
             }
+            if ($obj.PSObject.Properties['tile_linked'] -and $null -ne $obj.tile_linked) {
+                $tileLinked = [bool]$obj.tile_linked
+            }
         }
     } catch {}
     [pscustomobject]@{
@@ -726,6 +740,7 @@ function Get-SwitchPrefs {
         Profile    = $profile
         TileLayout = $tileLayout
         TileRatio  = $tileRatio
+        TileLinked = $tileLinked
     }
 }
 
@@ -735,7 +750,8 @@ function Save-SwitchPrefs {
         [string]$Account,
         [string]$Profile,
         [string]$TileLayout,
-        [string]$TileRatio
+        [string]$TileRatio,
+        [bool]$TileLinked
     )
     try {
         $cur = Get-SwitchPrefs
@@ -744,6 +760,7 @@ function Save-SwitchPrefs {
         $finalProfile = if ($PSBoundParameters.ContainsKey('Profile')) { $Profile } else { $cur.Profile }
         $finalLayout = if ($PSBoundParameters.ContainsKey('TileLayout') -and ($TileLayout -in $TileLayouts)) { $TileLayout } else { $cur.TileLayout }
         $finalRatio = if ($PSBoundParameters.ContainsKey('TileRatio')) { $TileRatio } else { $cur.TileRatio }
+        $finalLinked = if ($PSBoundParameters.ContainsKey('TileLinked')) { $TileLinked } else { [bool]$cur.TileLinked }
 
         $dir = Split-Path -Parent $PrefsPath
         if (-not (Test-Path -LiteralPath $dir)) {
@@ -753,6 +770,7 @@ function Save-SwitchPrefs {
             gemini_browser = $finalBrowser
             gemini_account = $finalAccount
             tile_layout    = $finalLayout
+            tile_linked    = $finalLinked
         }
         if ($finalRatio) {
             $payload.tile_ratio = $finalRatio
@@ -763,6 +781,46 @@ function Save-SwitchPrefs {
         $json = ($payload | ConvertTo-Json -Compress)
         [IO.File]::WriteAllText($PrefsPath, $json, [Text.UTF8Encoding]::new($false))
     } catch {}
+}
+
+$WatcherStatePath = Join-Path (Split-Path -Parent $PrefsPath) 'tile_watcher.json'
+
+function Get-LinkedWatcherInfo {
+    try {
+        if (-not (Test-Path -LiteralPath $WatcherStatePath -PathType Leaf)) {
+            return [pscustomobject]@{ Active = $false; Pid = 0; Layout = '' }
+        }
+        $obj = Get-Content -LiteralPath $WatcherStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $wPid = if ($obj.PSObject.Properties['pid']) { [int]$obj.pid } else { 0 }
+        $started = if ($obj.PSObject.Properties['started_at']) { [double]$obj.started_at } else { 0 }
+        $nowUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $alive = if ($wPid -gt 0) {
+            $null -ne (Get-Process -Id $wPid -ErrorAction SilentlyContinue)
+        } else {
+            ($nowUnix - $started) -lt 4
+        }
+        if (-not $alive) {
+            Remove-Item -LiteralPath $WatcherStatePath -Force -ErrorAction SilentlyContinue
+            return [pscustomobject]@{ Active = $false; Pid = 0; Layout = '' }
+        }
+        return [pscustomobject]@{
+            Active = $true
+            Pid    = $wPid
+            Layout = if ($obj.PSObject.Properties['layout']) { [string]$obj.layout } else { '' }
+        }
+    } catch {
+        return [pscustomobject]@{ Active = $false; Pid = 0; Layout = '' }
+    }
+}
+
+function Stop-LinkedWatcherLocal {
+    try {
+        if (Test-Path -LiteralPath $WatcherStatePath -PathType Leaf) {
+            Remove-Item -LiteralPath $WatcherStatePath -Force -ErrorAction SilentlyContinue
+            return $true
+        }
+    } catch {}
+    return $false
 }
 
 function Get-GeminiUrl([string]$AccountVal) {
@@ -1084,7 +1142,7 @@ function Show-WorkspaceTileDialog {
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
-    $dlg.ClientSize = New-Object System.Drawing.Size(446, 266)
+    $dlg.ClientSize = New-Object System.Drawing.Size(446, 316)
     $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
 
     $lblHint = New-Object System.Windows.Forms.Label
@@ -1169,11 +1227,45 @@ function Show-WorkspaceTileDialog {
     $dlgCmbAcc.SelectedIndex = if ($aIdx -ge 0) { $aIdx } else { 0 }
     $dlg.Controls.Add($dlgCmbAcc)
 
+    $chkLinked = New-Object System.Windows.Forms.CheckBox
+    $chkLinked.Text = '开启联动铺满（拖动交界自动填满，关闭任一窗自动结束）'
+    $chkLinked.Checked = [bool]$Prefs.TileLinked
+    $chkLinked.Location = New-Object System.Drawing.Point(18, 164)
+    $chkLinked.Size = New-Object System.Drawing.Size(412, 24)
+    $dlg.Controls.Add($chkLinked)
+
     $chkNoLaunch = New-Object System.Windows.Forms.CheckBox
     $chkNoLaunch.Text = '仅重排已打开窗口（不拉起新程序）'
-    $chkNoLaunch.Location = New-Object System.Drawing.Point(18, 166)
+    $chkNoLaunch.Location = New-Object System.Drawing.Point(18, 192)
     $chkNoLaunch.Size = New-Object System.Drawing.Size(360, 24)
     $dlg.Controls.Add($chkNoLaunch)
+
+    $wInfo = Get-LinkedWatcherInfo
+    $lblWatchState = New-Object System.Windows.Forms.Label
+    $lblWatchState.Location = New-Object System.Drawing.Point(18, 226)
+    $lblWatchState.Size = New-Object System.Drawing.Size(306, 22)
+    if ($wInfo.Active) {
+        $lblWatchState.Text = "联动状态：运行中 (PID=$($wInfo.Pid))，关任一窗自动停"
+        $lblWatchState.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
+    } else {
+        $lblWatchState.Text = '联动状态：未运行（自由拖动模式）'
+        $lblWatchState.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 114)
+    }
+    $dlg.Controls.Add($lblWatchState)
+
+    $btnStopWatch = New-Object System.Windows.Forms.Button
+    $btnStopWatch.Text = '停止联动'
+    $btnStopWatch.Location = New-Object System.Drawing.Point(332, 222)
+    $btnStopWatch.Size = New-Object System.Drawing.Size(96, 26)
+    $btnStopWatch.Enabled = [bool]$wInfo.Active
+    $btnStopWatch.Add_Click({
+        [void](Stop-LinkedWatcherLocal)
+        $btnStopWatch.Enabled = $false
+        $lblWatchState.Text = '联动状态：已手动停止（恢复自由模式）'
+        $lblWatchState.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 114)
+        Append-Log '已手动停止联动铺满守护，窗口恢复自由拖动模式。'
+    })
+    $dlg.Controls.Add($btnStopWatch)
 
     $script:tileDialogResult = $null
 
@@ -1183,7 +1275,7 @@ function Show-WorkspaceTileDialog {
     $bRun.ForeColor = [System.Drawing.Color]::White
     $bRun.FlatStyle = 'Flat'
     $bRun.FlatAppearance.BorderSize = 0
-    $bRun.Location = New-Object System.Drawing.Point(18, 208)
+    $bRun.Location = New-Object System.Drawing.Point(18, 262)
     $bRun.Size = New-Object System.Drawing.Size(134, 36)
     $bRun.Add_Click({
         $bArr = $bChoices.ToArray()
@@ -1194,6 +1286,7 @@ function Show-WorkspaceTileDialog {
             Browser  = if ($dlgCmbBr.SelectedIndex -ge 0) { $bArr[$dlgCmbBr.SelectedIndex] } else { 'auto' }
             Account  = if ($dlgCmbAcc.SelectedIndex -ge 0) { $AccountValues[$dlgCmbAcc.SelectedIndex] } else { 'default' }
             NoLaunch = [bool]$chkNoLaunch.Checked
+            Linked   = [bool]$chkLinked.Checked
         }
         $dlg.Close()
     })
@@ -1201,7 +1294,7 @@ function Show-WorkspaceTileDialog {
 
     $bSc = New-Object System.Windows.Forms.Button
     $bSc.Text = '建桌面快捷方式'
-    $bSc.Location = New-Object System.Drawing.Point(164, 208)
+    $bSc.Location = New-Object System.Drawing.Point(164, 262)
     $bSc.Size = New-Object System.Drawing.Size(146, 36)
     $bSc.Add_Click({
         $bArr = $bChoices.ToArray()
@@ -1212,6 +1305,7 @@ function Show-WorkspaceTileDialog {
             Browser  = if ($dlgCmbBr.SelectedIndex -ge 0) { $bArr[$dlgCmbBr.SelectedIndex] } else { 'auto' }
             Account  = if ($dlgCmbAcc.SelectedIndex -ge 0) { $AccountValues[$dlgCmbAcc.SelectedIndex] } else { 'default' }
             NoLaunch = $false
+            Linked   = [bool]$chkLinked.Checked
         }
         $dlg.Close()
     })
@@ -1219,7 +1313,7 @@ function Show-WorkspaceTileDialog {
 
     $bCancel = New-Object System.Windows.Forms.Button
     $bCancel.Text = '取消'
-    $bCancel.Location = New-Object System.Drawing.Point(322, 208)
+    $bCancel.Location = New-Object System.Drawing.Point(322, 262)
     $bCancel.Size = New-Object System.Drawing.Size(106, 36)
     $bCancel.Add_Click({ $script:tileDialogResult = $null; $dlg.Close() })
     $dlg.Controls.Add($bCancel)
@@ -1244,8 +1338,8 @@ $btnTile.Add_Click({
         $pick = Show-WorkspaceTileDialog -Installed $installed -Prefs $prefs
         if (-not $pick) { return }
 
-        # 保存本次选中的布局、比例与账号（同时同步主界面账号下拉框）
-        Save-SwitchPrefs -TileLayout $pick.Layout -TileRatio $pick.Ratio -Account $pick.Account
+        # 保存本次选中的布局、比例、联动开关与账号（同时同步主界面账号下拉框）
+        Save-SwitchPrefs -TileLayout $pick.Layout -TileRatio $pick.Ratio -TileLinked $pick.Linked -Account $pick.Account
         $accIdx = [Array]::IndexOf($AccountValues, $pick.Account)
         if ($cmbAccount -and $accIdx -ge 0) {
             $script:suppressPrefSave = $true
@@ -1254,9 +1348,10 @@ $btnTile.Add_Click({
 
         if ($pick.Action -eq 'shortcut') {
             $wsRes = New-WorkspaceDesktopShortcut -Name $WorkspaceShortcutName
+            $linkText = if ($pick.Linked) { '联动铺满=开' } else { '联动铺满=关' }
             $lblStatusLine.Text = "已创建桌面工作台图标: $WorkspaceShortcutName.lnk"
             $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
-            Append-Log "已创建桌面工作台快捷方式：$($wsRes.Path)（当前预设：$($pick.Layout) / $($pick.Ratio)）"
+            Append-Log "已创建桌面工作台快捷方式：$($wsRes.Path)（当前预设：$($pick.Layout) / $($pick.Ratio) / $linkText）"
             return
         }
 
@@ -1269,7 +1364,7 @@ $btnTile.Add_Click({
         $script:actionStartedAt = Get-Date
         $lblStatusLine.Text = "正在并排工作台 ($($pick.Ratio))..."
         $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(40, 90, 180)
-        Append-Log "开始执行并排工作台（预设=$($pick.Layout)，比例=$($pick.Ratio)，浏览器=$($pick.Browser)，账号=$($pick.Account)）..."
+        Append-Log "开始执行并排工作台（预设=$($pick.Layout)，比例=$($pick.Ratio)，联动铺满=$($pick.Linked)，浏览器=$($pick.Browser)，账号=$($pick.Account)）..."
         $script:actionTask = Start-BgTask $sbTile @{
             RootDir        = $Root
             PythonExe      = $basePy
@@ -1280,6 +1375,7 @@ $btnTile.Add_Click({
             Account        = $pick.Account
             BrowserProfile = $prefs.Profile
             NoLaunch       = $pick.NoLaunch
+            Linked         = $pick.Linked
         }
     } catch {
         Set-Busy $false

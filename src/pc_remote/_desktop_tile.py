@@ -13,6 +13,7 @@ import argparse
 import ctypes
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -149,6 +150,7 @@ def load_switch_prefs(prefs_path: Path) -> dict[str, Any]:
         "browser_profile": "",
         "tile_layout": "vscode_gemini",
         "tile_ratio": "",
+        "tile_linked": False,
     }
     try:
         if prefs_path.is_file():
@@ -158,6 +160,100 @@ def load_switch_prefs(prefs_path: Path) -> dict[str, Any]:
     except Exception:
         pass
     return defaults
+
+
+def compute_linked_boundaries(
+    work_area: Rect,
+    prev_bounds: list[int],
+    cur_rects: list[Rect],
+    *,
+    min_width: int = 320,
+    tolerance: int = 3,
+) -> tuple[list[int], set[int], int | None, bool]:
+    """根据当前可见窗口边框计算联动铺满后的新边界。
+
+    返回 (new_bounds, changed_boundaries, active_mover_idx, any_edge_drift)：
+    - 仅当窗口某侧边被拉伸/缩放（非整窗平移）时，更新对应内部边界并带动相邻窗口自动填满；
+    - 整窗误拖平移不破坏既有分屏比例，松手后自动吸回原槽位；
+    - 内部边界严格钳位，保证每个窗口至少保留 min_width 像素宽度。
+    """
+    n = len(cur_rects)
+    if n < 2 or len(prev_bounds) != n + 1:
+        return list(prev_bounds), set(), None, False
+
+    eff_min = max(120, min(min_width, work_area.width // n))
+    new_bounds = list(prev_bounds)
+    new_bounds[0] = work_area.left
+    new_bounds[-1] = work_area.right
+    changed_boundaries: set[int] = set()
+    active_mover_idx: int | None = None
+    best_delta = 0
+
+    # 先判断每个窗口是否属于“整窗平移”（左右边同时移动且宽度几乎不变）
+    is_pure_move: list[bool] = []
+    for i, r in enumerate(cur_rects):
+        dl = r.left - prev_bounds[i]
+        dr = r.right - prev_bounds[i + 1]
+        prev_w = prev_bounds[i + 1] - prev_bounds[i]
+        moved_both = abs(dl) > tolerance and abs(dr) > tolerance
+        same_width = abs(r.width - prev_w) <= tolerance * 2
+        is_pure_move.append(moved_both and same_width)
+
+    for k in range(1, n):
+        left_r = cur_rects[k - 1]
+        right_r = cur_rects[k]
+        d_left = 0 if is_pure_move[k - 1] else (left_r.right - prev_bounds[k])
+        d_right = 0 if is_pure_move[k] else (right_r.left - prev_bounds[k])
+
+        cand: int | None = None
+        mover: int | None = None
+        delta = 0
+        if abs(d_left) > tolerance and abs(d_right) <= tolerance:
+            cand = left_r.right
+            mover = k - 1
+            delta = abs(d_left)
+        elif abs(d_right) > tolerance and abs(d_left) <= tolerance:
+            cand = right_r.left
+            mover = k
+            delta = abs(d_right)
+        elif abs(d_left) > tolerance and abs(d_right) > tolerance:
+            if abs(d_left) >= abs(d_right):
+                cand = left_r.right
+                mover = k - 1
+                delta = abs(d_left)
+            else:
+                cand = right_r.left
+                mover = k
+                delta = abs(d_right)
+
+        if cand is not None:
+            min_allowed = new_bounds[k - 1] + eff_min
+            max_allowed = work_area.right - eff_min * (n - k)
+            clamped = max(min_allowed, min(max_allowed, cand))
+            if abs(clamped - prev_bounds[k]) > tolerance:
+                new_bounds[k] = clamped
+                changed_boundaries.add(k)
+                if delta > best_delta:
+                    best_delta = delta
+                    active_mover_idx = mover
+            # 若后续边界被压缩到不足 eff_min，顺次向右推开
+            for m in range(k + 1, n):
+                if new_bounds[m] < new_bounds[m - 1] + eff_min:
+                    new_bounds[m] = min(work_area.right - eff_min * (n - m), new_bounds[m - 1] + eff_min)
+                    changed_boundaries.add(m)
+
+    any_edge_drift = False
+    for i, r in enumerate(cur_rects):
+        if (
+            abs(r.left - new_bounds[i]) > tolerance
+            or abs(r.right - new_bounds[i + 1]) > tolerance
+            or abs(r.top - work_area.top) > tolerance
+            or abs(r.bottom - work_area.bottom) > tolerance
+        ):
+            any_edge_drift = True
+            break
+
+    return new_bounds, changed_boundaries, active_mover_idx, any_edge_drift
 
 
 def classify_window(win: WindowEntry) -> tuple[str, int] | None:
@@ -437,18 +533,21 @@ def _get_outer_and_extended_rect(hwnd: int) -> tuple[Rect, Rect]:
     return outer_r, outer_r
 
 
-def move_window_to_slot(hwnd: int, slot: Rect) -> Rect:
+def move_window_to_slot(hwnd: int, slot: Rect, *, activate: bool = True, settle: bool = True) -> Rect:
     """将指定窗口恢复为普通态并像素级对齐到目标槽位（补偿 Win11 阴影边距）。"""
     user32 = ctypes.windll.user32
     SW_RESTORE = 9
+    SWP_NOZORDER = 0x0004
+    SWP_NOACTIVATE = 0x0010
     SWP_NOOWNERZORDER = 0x0200
     SWP_SHOWWINDOW = 0x0040
 
     was_special = bool(user32.IsIconic(hwnd) or user32.IsZoomed(hwnd))
-    if was_special:
+    if was_special and activate:
         user32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
         time.sleep(0.08)
 
+    flags = (SWP_NOOWNERZORDER | SWP_SHOWWINDOW) if activate else (SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
     outer, ext = _get_outer_and_extended_rect(hwnd)
     target = compensate_frame_rect(slot, outer, ext)
     user32.SetWindowPos(
@@ -458,11 +557,11 @@ def move_window_to_slot(hwnd: int, slot: Rect) -> Rect:
         target.top,
         target.width,
         target.height,
-        SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        flags,
     )
 
     # 若刚从最大化/最小化恢复，二次校对 DWM 边框，消除首帧延迟误差
-    if was_special:
+    if was_special and activate and settle:
         time.sleep(0.08)
         outer2, ext2 = _get_outer_and_extended_rect(hwnd)
         target2 = compensate_frame_rect(slot, outer2, ext2)
@@ -474,10 +573,242 @@ def move_window_to_slot(hwnd: int, slot: Rect) -> Rect:
                 target2.top,
                 target2.width,
                 target2.height,
-                SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                flags,
             )
             return target2
     return target
+
+
+def _is_left_mouse_down() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        # VK_LBUTTON = 0x01; 最高位为 1 表示当前正按住鼠标左键
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+    except Exception:
+        return False
+
+
+def _is_window_alive_for_watch(hwnd: int) -> bool:
+    if os.name != "nt":
+        return False
+    user32 = ctypes.windll.user32
+    if not user32.IsWindow(wintypes.HWND(hwnd)):
+        return False
+    # 最小化时 IsIconic 为 True，仍视为存活；若既未最小化又不可见，通常已关闭/隐藏
+    if not user32.IsWindowVisible(wintypes.HWND(hwnd)) and not user32.IsIconic(wintypes.HWND(hwnd)):
+        return False
+    return True
+
+
+def _is_pid_running(pid: int) -> bool:
+    if os.name != "nt" or pid <= 0:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return False
+    try:
+        code = wintypes.DWORD(0)
+        return bool(kernel32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == STILL_ACTIVE)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def _watcher_state_path(prefs_path: Path) -> Path:
+    return prefs_path.parent / "tile_watcher.json"
+
+
+def stop_linked_watcher(watcher_path: Path) -> bool:
+    """通过删除状态文件优雅通知现有联动铺满守护自动退出（无需强杀进程）。"""
+    existed = watcher_path.is_file()
+    try:
+        if existed:
+            watcher_path.unlink()
+    except OSError:
+        pass
+    return existed
+
+
+def get_linked_watcher_status(watcher_path: Path) -> dict[str, Any]:
+    """查询当前是否已有活跃的联动铺满后台守护。"""
+    if not watcher_path.is_file():
+        return {"active": False}
+    try:
+        data = json.loads(watcher_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {"active": False}
+    pid = int(data.get("pid") or 0)
+    started_at = float(data.get("started_at") or 0)
+    # 刚拉起 3 秒内 pid 可能尚未回写，视为活跃；之后校验进程仍在运行
+    alive = (time.time() - started_at < 3.0) if pid == 0 else _is_pid_running(pid)
+    if not alive:
+        stop_linked_watcher(watcher_path)
+        return {"active": False}
+    return {
+        "active": True,
+        "pid": pid,
+        "layout": str(data.get("layout") or ""),
+        "hwnds": list(data.get("hwnds") or []),
+    }
+
+
+def _start_linked_watcher_daemon(
+    watcher_path: Path,
+    *,
+    layout: str,
+    hwnds: list[int],
+    work_area: Rect,
+    bounds: list[int],
+) -> str:
+    """写入守护配置并以后台无黑框 pythonw.exe 拉起联动铺满监听进程。"""
+    run_id = secrets.token_hex(8)
+    watcher_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "run_id": run_id,
+        "pid": 0,
+        "layout": layout,
+        "hwnds": hwnds,
+        "work_area": [work_area.left, work_area.top, work_area.right, work_area.bottom],
+        "bounds": bounds,
+        "started_at": time.time(),
+    }
+    watcher_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    base_pyw = Path(sys.base_prefix) / "pythonw.exe"
+    py_exe = str(base_pyw) if base_pyw.is_file() else sys.executable
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(_REPO_ROOT / "src")
+    env["PYTHONUTF8"] = "1"
+    creationflags = (0x00000200 | 0x08000000) if os.name == "nt" else 0
+    subprocess.Popen(
+        [py_exe, "-m", "pc_remote._desktop_tile", "--watch-state", str(watcher_path), "--run-id", run_id],
+        cwd=str(_REPO_ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    return run_id
+
+
+def run_linked_watcher(watcher_path: Path, run_id: str) -> int:
+    """后台联动铺满主循环：拖动交界线时实时带动相邻窗口填满；关闭任一受管窗口或被替换后自动退出。"""
+    if os.name != "nt":
+        return 0
+    _enable_dpi_awareness()
+    user32 = ctypes.windll.user32
+
+    try:
+        state = json.loads(watcher_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return 1
+    if str(state.get("run_id") or "") != run_id:
+        return 0
+
+    # 回写自身 PID 供界面查询运行状态
+    state["pid"] = os.getpid()
+    try:
+        watcher_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+    hwnds = [int(h) for h in state.get("hwnds", [])]
+    wa_raw = state.get("work_area", [0, 0, 1920, 1040])
+    work_area = Rect(int(wa_raw[0]), int(wa_raw[1]), int(wa_raw[2]), int(wa_raw[3]))
+    bounds = [int(b) for b in state.get("bounds", [])]
+    if len(hwnds) < 2 or len(bounds) != len(hwnds) + 1:
+        return 0
+
+    was_dragging = False
+    missing_strikes = 0
+    last_state_check = 0.0
+
+    def _still_owner() -> bool:
+        try:
+            cur = json.loads(watcher_path.read_text(encoding="utf-8-sig"))
+            return str(cur.get("run_id") or "") == run_id
+        except Exception:
+            return False
+
+    try:
+        while True:
+            now = time.monotonic()
+            # 每 0.4s 检查是否被用户手动停止或新排版取代
+            if now - last_state_check >= 0.4:
+                last_state_check = now
+                if not _still_owner():
+                    return 0
+
+            # 1. 检测是否有任意受管窗口被用户关闭
+            if not all(_is_window_alive_for_watch(h) for h in hwnds):
+                missing_strikes += 1
+                if missing_strikes >= 2:
+                    return 0
+                time.sleep(0.25)
+                continue
+            missing_strikes = 0
+
+            # 2. 若用户临时最小化或最大化了其中某个窗口，暂停干预（绝不与用户抢最大化/最小化）
+            if any(bool(user32.IsIconic(wintypes.HWND(h)) or user32.IsZoomed(wintypes.HWND(h))) for h in hwnds):
+                was_dragging = False
+                time.sleep(0.25)
+                continue
+
+            cur_rects = [_get_outer_and_extended_rect(h)[1] for h in hwnds]
+            dragging = _is_left_mouse_down()
+            new_bounds, changed_b, mover_idx, any_drift = compute_linked_boundaries(
+                work_area, bounds, cur_rects
+            )
+
+            if dragging:
+                if changed_b:
+                    # 拖动进行中：只实时调整“非正在被拖动的邻居窗口”，绝不打断鼠标当前拖拽的窗口
+                    for idx, h in enumerate(hwnds):
+                        if idx == mover_idx:
+                            continue
+                        slot = Rect(new_bounds[idx], work_area.top, new_bounds[idx + 1], work_area.bottom)
+                        cur = cur_rects[idx]
+                        if (
+                            abs(cur.left - slot.left) > 3
+                            or abs(cur.right - slot.right) > 3
+                            or abs(cur.top - slot.top) > 3
+                            or abs(cur.bottom - slot.bottom) > 3
+                        ):
+                            move_window_to_slot(h, slot, activate=False, settle=False)
+                    bounds = new_bounds
+                was_dragging = True
+                time.sleep(0.05)
+            else:
+                if was_dragging or changed_b or any_drift:
+                    # 鼠标松开或有边缘偏差：统一把所有窗口严丝合缝贴齐新边界与全高度
+                    for idx, h in enumerate(hwnds):
+                        slot = Rect(new_bounds[idx], work_area.top, new_bounds[idx + 1], work_area.bottom)
+                        cur = cur_rects[idx]
+                        if (
+                            abs(cur.left - slot.left) > 3
+                            or abs(cur.right - slot.right) > 3
+                            or abs(cur.top - slot.top) > 3
+                            or abs(cur.bottom - slot.bottom) > 3
+                        ):
+                            move_window_to_slot(h, slot, activate=False, settle=False)
+                    bounds = new_bounds
+                was_dragging = False
+                time.sleep(0.18)
+    finally:
+        if _still_owner():
+            stop_linked_watcher(watcher_path)
 
 
 # ---------------------------------------------------------------------------
@@ -718,6 +1049,7 @@ def arrange_workspace(
             {
                 "role": role,
                 "label": _SLOT_LABELS.get(role, role),
+                "hwnd": win.hwnd,
                 "title": win.title,
                 "exe": win.exe_name,
                 "pid": win.pid,
@@ -735,6 +1067,7 @@ def arrange_workspace(
         "browser": browser_name,
         "gemini_url": gemini_url,
         "work_area": [work_area.left, work_area.top, work_area.width, work_area.height],
+        "slot_bounds": [slot_rects[0].left, *[sr.right for sr in slot_rects]] if slot_rects else [],
         "launched": [_SLOT_LABELS.get(r, r) for r in launched_roles],
         "placed": placed,
         "missing": missing,
@@ -751,11 +1084,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--account", help="Google 账号槽位：default 或 0-9")
     parser.add_argument("--profile", help="可选浏览器 --profile-directory 名称")
     parser.add_argument("--no-launch", action="store_true", help="仅重排已打开的窗口，不自动拉起缺失程序")
+    parser.add_argument("--linked", dest="linked", action="store_true", default=None, help="开启联动铺满守护")
+    parser.add_argument("--no-linked", dest="linked", action="store_false", help="关闭联动铺满守护")
+    parser.add_argument("--stop-watch", action="store_true", help="停止当前运行中的联动铺满守护并退出")
+    parser.add_argument("--watch-status", action="store_true", help="输出当前联动铺满守护状态 JSON")
+    parser.add_argument("--watch-state", help="内部参数：联动守护状态文件路径")
+    parser.add_argument("--run-id", help="内部参数：联动守护代次 ID")
     parser.add_argument("--timeout", type=float, default=10.0, help="等待新拉起窗口出现的秒数（默认 10s）")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
     args = parser.parse_args(argv)
 
+    # 内部后台守护模式
+    if args.watch_state and args.run_id:
+        return run_linked_watcher(Path(args.watch_state), args.run_id)
+
     prefs_path = Path(args.prefs) if args.prefs else (_REPO_ROOT / "state" / "mcp-switch-prefs.json")
+    watcher_path = _watcher_state_path(prefs_path)
+
+    if args.stop_watch:
+        stopped = stop_linked_watcher(watcher_path)
+        out = {"ok": True, "stopped": stopped}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            print("已停止联动铺满守护。" if stopped else "当前没有运行中的联动铺满守护。")
+        return 0
+
+    if args.watch_status:
+        st = get_linked_watcher_status(watcher_path)
+        print(json.dumps(st, ensure_ascii=False))
+        return 0
+
     prefs = load_switch_prefs(prefs_path)
 
     layout = args.layout or str(prefs.get("tile_layout") or "vscode_gemini")
@@ -765,6 +1124,10 @@ def main(argv: list[str] | None = None) -> int:
     browser = args.browser if args.browser is not None else str(prefs.get("gemini_browser") or "")
     account = args.account if args.account is not None else str(prefs.get("gemini_account") or "default")
     profile = args.profile if args.profile is not None else str(prefs.get("browser_profile") or "")
+    linked_mode = bool(prefs.get("tile_linked", False)) if args.linked is None else bool(args.linked)
+
+    # 每次重新排版前先停掉旧的联动守护，防止旧守护干扰新排版
+    stop_linked_watcher(watcher_path)
 
     res = arrange_workspace(
         layout=layout,
@@ -776,11 +1139,31 @@ def main(argv: list[str] | None = None) -> int:
         wait_timeout_sec=args.timeout,
     )
 
+    placed_items = res.get("placed") or []
+    res["linked_active"] = False
+    if linked_mode and res.get("ok") and not res.get("missing") and len(placed_items) >= 2:
+        wa = res["work_area"]
+        wa_rect = Rect(wa[0], wa[1], wa[0] + wa[2], wa[1] + wa[3])
+        hwnds = [int(p["hwnd"]) for p in placed_items]
+        bounds = [int(b) for b in res.get("slot_bounds", [])]
+        if len(bounds) == len(hwnds) + 1:
+            _start_linked_watcher_daemon(
+                watcher_path,
+                layout=layout,
+                hwnds=hwnds,
+                work_area=wa_rect,
+                bounds=bounds,
+            )
+            res["linked_active"] = True
+    elif linked_mode and res.get("missing"):
+        res.setdefault("warnings", []).append("有窗口未就绪，本次未启动联动铺满守护。")
+
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
-        placed_desc = " / ".join(f"{p['label']}({p['slot'][2]}x{p['slot'][3]})" for p in res.get("placed", []))
-        print(f"[{res.get('layout_label')}] 比例={res.get('ratio')} -> {placed_desc}")
+        placed_desc = " / ".join(f"{p['label']}({p['slot'][2]}x{p['slot'][3]})" for p in placed_items)
+        suffix = " [联动铺满已开启]" if res.get("linked_active") else ""
+        print(f"[{res.get('layout_label')}] 比例={res.get('ratio')} -> {placed_desc}{suffix}")
         if res.get("missing"):
             print(f"未就绪窗口: {', '.join(res['missing'])}")
         for w in res.get("warnings", []):

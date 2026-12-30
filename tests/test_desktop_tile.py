@@ -11,12 +11,15 @@ from pc_remote._desktop_tile import (
     WindowEntry,
     classify_window,
     compensate_frame_rect,
+    compute_linked_boundaries,
     compute_slot_rects,
+    get_linked_watcher_status,
     get_work_area,
     load_switch_prefs,
     parse_ratio_weights,
     pick_windows_for_slots,
     resolve_gemini_url,
+    stop_linked_watcher,
 )
 
 
@@ -109,3 +112,61 @@ def test_get_work_area_smoke_on_windows():
     if os.name == "nt":
         wa = get_work_area()
         assert wa.width >= 640 and wa.height >= 400
+
+
+def test_compute_linked_boundaries_two_and_three_columns():
+    wa = Rect(0, 0, 2560, 1392)
+
+    # 1. 双列：左窗右边框向左拉到 1400 -> 边界更新到 1400，active_mover_idx = 0
+    prev2 = [0, 1664, 2560]
+    rects_drag_left = [Rect(0, 0, 1400, 1392), Rect(1664, 0, 2560, 1392)]
+    nb, ch, mover, drift = compute_linked_boundaries(wa, prev2, rects_drag_left)
+    assert nb == [0, 1400, 2560]
+    assert ch == {1} and mover == 0 and drift is True
+
+    # 2. 双列：右窗左边框向右拉到 1800 -> 边界更新到 1800，active_mover_idx = 1
+    rects_drag_right = [Rect(0, 0, 1400, 1392), Rect(1800, 0, 2560, 1392)]
+    nb2, ch2, mover2, _ = compute_linked_boundaries(wa, [0, 1400, 2560], rects_drag_right)
+    assert nb2 == [0, 1800, 2560]
+    assert ch2 == {1} and mover2 == 1
+
+    # 3. 整窗平移（标题栏误拖）：不应破坏分屏边界，仅标记 drift 以便松手吸回原位
+    rects_moved = [Rect(60, 20, 1860, 1412), Rect(1800, 0, 2560, 1392)]
+    nb3, ch3, mover3, drift3 = compute_linked_boundaries(wa, [0, 1800, 2560], rects_moved)
+    assert nb3 == [0, 1800, 2560]
+    assert ch3 == set() and mover3 is None and drift3 is True
+
+    # 4. 最小宽度保护：把左窗拉太窄（50px）会被钳位到 min_width=320
+    rects_crushed = [Rect(0, 0, 50, 1392), Rect(1800, 0, 2560, 1392)]
+    nb4, ch4, _, _ = compute_linked_boundaries(wa, [0, 1800, 2560], rects_crushed, min_width=320)
+    assert nb4 == [0, 320, 2560] and 1 in ch4
+
+    # 5. 三列：拖中间窗的右边框向右挤压右窗，左边界保持不变、右边界钳位保护
+    prev3 = [0, 768, 1792, 2560]
+    rects3 = [Rect(0, 0, 768, 1392), Rect(768, 0, 2000, 1392), Rect(1792, 0, 2560, 1392)]
+    nb5, ch5, mover5, _ = compute_linked_boundaries(wa, prev3, rects3)
+    assert nb5 == [0, 768, 2000, 2560]
+    assert ch5 == {2} and mover5 == 1
+
+
+def test_linked_watcher_state_file_stop_and_stale_cleanup(tmp_path: Path):
+    wp = tmp_path / "tile_watcher.json"
+    assert get_linked_watcher_status(wp)["active"] is False
+
+    # 写入一个已不存在的陈旧 PID，查询时应自动判定为非活跃并清理残留文件
+    wp.write_text(
+        json.dumps({"run_id": "old", "pid": 999999, "layout": "vscode_gemini", "hwnds": [1, 2], "started_at": 1.0}),
+        encoding="utf-8",
+    )
+    assert get_linked_watcher_status(wp)["active"] is False
+    assert not wp.exists()
+
+    # 模拟当前进程活跃状态，并验证 stop_linked_watcher 可清理
+    wp.write_text(
+        json.dumps({"run_id": "live", "pid": os.getpid(), "layout": "triple", "hwnds": [1, 2, 3], "started_at": 1.0}),
+        encoding="utf-8",
+    )
+    st = get_linked_watcher_status(wp)
+    assert st["active"] is True and st["layout"] == "triple"
+    assert stop_linked_watcher(wp) is True
+    assert get_linked_watcher_status(wp)["active"] is False
