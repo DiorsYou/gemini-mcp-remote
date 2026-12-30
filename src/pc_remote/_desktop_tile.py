@@ -353,22 +353,124 @@ def pick_windows_for_slots(
 
 
 # ---------------------------------------------------------------------------
-# Windows Win32 / DWM 交互层
+# Windows Win32 / DWM 交互层（独立 WinDLL 实例 + 完整 64 位 argtypes/restype）
 # ---------------------------------------------------------------------------
+
+_USER32_DLL: Any = None
+_KERNEL32_DLL: Any = None
+_DWMAPI_DLL: Any = None
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def _win32_user32() -> Any:
+    global _USER32_DLL
+    if _USER32_DLL is None:
+        dll = ctypes.WinDLL("user32", use_last_error=True)
+        try:
+            dll.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            dll.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        except AttributeError:
+            pass
+        dll.SetProcessDPIAware.argtypes = []
+        dll.SetProcessDPIAware.restype = wintypes.BOOL
+        dll.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        dll.MonitorFromWindow.restype = ctypes.c_void_p
+        dll.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+        dll.GetMonitorInfoW.restype = wintypes.BOOL
+        dll.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+        dll.SystemParametersInfoW.restype = wintypes.BOOL
+        dll.IsWindowVisible.argtypes = [wintypes.HWND]
+        dll.IsWindowVisible.restype = wintypes.BOOL
+        dll.IsWindow.argtypes = [wintypes.HWND]
+        dll.IsWindow.restype = wintypes.BOOL
+        dll.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        dll.GetWindow.restype = wintypes.HWND
+        dll.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        dll.GetWindowLongW.restype = wintypes.LONG
+        dll.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        dll.GetWindowTextLengthW.restype = ctypes.c_int
+        dll.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        dll.GetWindowTextW.restype = ctypes.c_int
+        dll.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        dll.GetClassNameW.restype = ctypes.c_int
+        dll.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        dll.GetWindowThreadProcessId.restype = wintypes.DWORD
+        dll.IsIconic.argtypes = [wintypes.HWND]
+        dll.IsIconic.restype = wintypes.BOOL
+        dll.IsZoomed.argtypes = [wintypes.HWND]
+        dll.IsZoomed.restype = wintypes.BOOL
+        dll.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+        dll.EnumWindows.restype = wintypes.BOOL
+        dll.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        dll.GetWindowRect.restype = wintypes.BOOL
+        dll.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        dll.ShowWindow.restype = wintypes.BOOL
+        dll.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        dll.SetWindowPos.restype = wintypes.BOOL
+        dll.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        dll.GetAsyncKeyState.restype = wintypes.SHORT
+        _USER32_DLL = dll
+    return _USER32_DLL
+
+
+def _win32_kernel32() -> Any:
+    global _KERNEL32_DLL
+    if _KERNEL32_DLL is None:
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)
+        dll.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        dll.OpenProcess.restype = ctypes.c_void_p
+        dll.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        dll.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        dll.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        dll.GetExitCodeProcess.restype = wintypes.BOOL
+        dll.CloseHandle.argtypes = [ctypes.c_void_p]
+        dll.CloseHandle.restype = wintypes.BOOL
+        _KERNEL32_DLL = dll
+    return _KERNEL32_DLL
+
+
+def _win32_dwmapi() -> Any:
+    global _DWMAPI_DLL
+    if _DWMAPI_DLL is None:
+        dll = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dll.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dll.DwmGetWindowAttribute.restype = ctypes.c_long
+        _DWMAPI_DLL = dll
+    return _DWMAPI_DLL
+
 
 def _enable_dpi_awareness() -> None:
     if os.name != "nt":
         return
     try:
-        user32 = ctypes.windll.user32
-        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
-        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        user32 = _win32_user32()
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
         if not user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
             user32.SetProcessDPIAware()
     except Exception:
         try:
-            ctypes.windll.user32.SetProcessDPIAware()
+            _win32_user32().SetProcessDPIAware()
         except Exception:
             pass
 
@@ -378,22 +480,10 @@ def get_work_area(anchor_hwnd: int | None = None) -> Rect:
     if os.name != "nt":
         return Rect(0, 0, 1920, 1040)
     _enable_dpi_awareness()
-    user32 = ctypes.windll.user32
-
-    class _MONITORINFO(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", wintypes.DWORD),
-            ("rcMonitor", wintypes.RECT),
-            ("rcWork", wintypes.RECT),
-            ("dwFlags", wintypes.DWORD),
-        ]
+    user32 = _win32_user32()
 
     if anchor_hwnd:
         try:
-            user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
-            user32.MonitorFromWindow.restype = ctypes.c_void_p
-            user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
-            user32.GetMonitorInfoW.restype = wintypes.BOOL
             hmon = user32.MonitorFromWindow(wintypes.HWND(anchor_hwnd), 2)  # MONITOR_DEFAULTTONEAREST
             if hmon:
                 mi = _MONITORINFO()
@@ -413,16 +503,8 @@ def get_work_area(anchor_hwnd: int | None = None) -> Rect:
 def _query_process_exe_name(pid: int) -> str:
     if os.name != "nt" or pid <= 0:
         return ""
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win32_kernel32()
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        ctypes.c_void_p, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = wintypes.BOOL
 
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
@@ -441,7 +523,7 @@ def _is_window_cloaked(hwnd: int) -> bool:
     if os.name != "nt":
         return False
     try:
-        dwmapi = ctypes.windll.dwmapi
+        dwmapi = _win32_dwmapi()
         cloaked = wintypes.DWORD(0)
         hr = dwmapi.DwmGetWindowAttribute(
             wintypes.HWND(hwnd),
@@ -459,7 +541,7 @@ def enumerate_top_windows() -> list[WindowEntry]:
     if os.name != "nt":
         return []
     _enable_dpi_awareness()
-    user32 = ctypes.windll.user32
+    user32 = _win32_user32()
     GW_OWNER = 4
     GWL_EXSTYLE = -20
     WS_EX_TOOLWINDOW = 0x00000080
@@ -468,31 +550,32 @@ def enumerate_top_windows() -> list[WindowEntry]:
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
+        h = wintypes.HWND(hwnd)
+        if not user32.IsWindowVisible(h):
             return True
-        if user32.GetWindow(hwnd, GW_OWNER):
+        if user32.GetWindow(h, GW_OWNER):
             return True
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        ex_style = user32.GetWindowLongW(h, GWL_EXSTYLE)
         if ex_style & WS_EX_TOOLWINDOW:
             return True
-        if _is_window_cloaked(hwnd):
+        if _is_window_cloaked(int(hwnd)):
             return True
 
-        title_len = user32.GetWindowTextLengthW(hwnd)
+        title_len = user32.GetWindowTextLengthW(h)
         if title_len <= 0:
             return True
         title_buf = ctypes.create_unicode_buffer(title_len + 2)
-        user32.GetWindowTextW(hwnd, title_buf, title_len + 2)
+        user32.GetWindowTextW(h, title_buf, title_len + 2)
         title = title_buf.value.strip()
         if not title:
             return True
 
         cls_buf = ctypes.create_unicode_buffer(256)
-        user32.GetClassNameW(hwnd, cls_buf, 256)
+        user32.GetClassNameW(h, cls_buf, 256)
         cls_name = cls_buf.value
 
         pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
         exe_name = _query_process_exe_name(int(pid.value))
         results.append(
             WindowEntry(
@@ -501,24 +584,24 @@ def enumerate_top_windows() -> list[WindowEntry]:
                 exe_name=exe_name,
                 class_name=cls_name,
                 title=title,
-                is_minimized=bool(user32.IsIconic(hwnd)),
-                is_maximized=bool(user32.IsZoomed(hwnd)),
+                is_minimized=bool(user32.IsIconic(h)),
+                is_maximized=bool(user32.IsZoomed(h)),
             )
         )
         return True
 
     cb = EnumWindowsProc(_callback)
-    user32.EnumWindows(cb, 0)
+    user32.EnumWindows(ctypes.cast(cb, ctypes.c_void_p), 0)
     return results
 
 
 def _get_outer_and_extended_rect(hwnd: int) -> tuple[Rect, Rect]:
-    user32 = ctypes.windll.user32
+    user32 = _win32_user32()
     outer = wintypes.RECT()
     user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(outer))
     outer_r = Rect(outer.left, outer.top, outer.right, outer.bottom)
     try:
-        dwmapi = ctypes.windll.dwmapi
+        dwmapi = _win32_dwmapi()
         ext = wintypes.RECT()
         hr = dwmapi.DwmGetWindowAttribute(
             wintypes.HWND(hwnd),
@@ -535,23 +618,24 @@ def _get_outer_and_extended_rect(hwnd: int) -> tuple[Rect, Rect]:
 
 def move_window_to_slot(hwnd: int, slot: Rect, *, activate: bool = True, settle: bool = True) -> Rect:
     """将指定窗口恢复为普通态并像素级对齐到目标槽位（补偿 Win11 阴影边距）。"""
-    user32 = ctypes.windll.user32
+    user32 = _win32_user32()
+    h = wintypes.HWND(hwnd)
     SW_RESTORE = 9
     SWP_NOZORDER = 0x0004
     SWP_NOACTIVATE = 0x0010
     SWP_NOOWNERZORDER = 0x0200
     SWP_SHOWWINDOW = 0x0040
 
-    was_special = bool(user32.IsIconic(hwnd) or user32.IsZoomed(hwnd))
+    was_special = bool(user32.IsIconic(h) or user32.IsZoomed(h))
     if was_special and activate:
-        user32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
+        user32.ShowWindow(h, SW_RESTORE)
         time.sleep(0.08)
 
     flags = (SWP_NOOWNERZORDER | SWP_SHOWWINDOW) if activate else (SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
     outer, ext = _get_outer_and_extended_rect(hwnd)
     target = compensate_frame_rect(slot, outer, ext)
     user32.SetWindowPos(
-        wintypes.HWND(hwnd),
+        h,
         wintypes.HWND(0),  # HWND_TOP
         target.left,
         target.top,
@@ -567,7 +651,7 @@ def move_window_to_slot(hwnd: int, slot: Rect, *, activate: bool = True, settle:
         target2 = compensate_frame_rect(slot, outer2, ext2)
         if target2 != target:
             user32.SetWindowPos(
-                wintypes.HWND(hwnd),
+                h,
                 wintypes.HWND(0),
                 target2.left,
                 target2.top,
@@ -584,7 +668,7 @@ def _is_left_mouse_down() -> bool:
         return False
     try:
         # VK_LBUTTON = 0x01; 最高位为 1 表示当前正按住鼠标左键
-        return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+        return bool(_win32_user32().GetAsyncKeyState(0x01) & 0x8000)
     except Exception:
         return False
 
@@ -592,11 +676,12 @@ def _is_left_mouse_down() -> bool:
 def _is_window_alive_for_watch(hwnd: int) -> bool:
     if os.name != "nt":
         return False
-    user32 = ctypes.windll.user32
-    if not user32.IsWindow(wintypes.HWND(hwnd)):
+    user32 = _win32_user32()
+    h = wintypes.HWND(hwnd)
+    if not user32.IsWindow(h):
         return False
     # 最小化时 IsIconic 为 True，仍视为存活；若既未最小化又不可见，通常已关闭/隐藏
-    if not user32.IsWindowVisible(wintypes.HWND(hwnd)) and not user32.IsIconic(wintypes.HWND(hwnd)):
+    if not user32.IsWindowVisible(h) and not user32.IsIconic(h):
         return False
     return True
 
@@ -604,15 +689,9 @@ def _is_window_alive_for_watch(hwnd: int) -> bool:
 def _is_pid_running(pid: int) -> bool:
     if os.name != "nt" or pid <= 0:
         return False
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win32_kernel32()
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     STILL_ACTIVE = 259
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
-    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = wintypes.BOOL
 
     h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not h:
@@ -708,7 +787,7 @@ def run_linked_watcher(watcher_path: Path, run_id: str) -> int:
     if os.name != "nt":
         return 0
     _enable_dpi_awareness()
-    user32 = ctypes.windll.user32
+    user32 = _win32_user32()
 
     try:
         state = json.loads(watcher_path.read_text(encoding="utf-8-sig"))

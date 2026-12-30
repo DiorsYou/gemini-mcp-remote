@@ -10,7 +10,7 @@
 .PARAMETER ShortcutName
   桌面快捷方式名称（不含 .lnk），默认 "PC Remote MCP 开关"。
 .PARAMETER CreateWorkspaceShortcut
-  在当前用户桌面创建“一键并排工作台”无黑框快捷方式后退出（双击直接按已保存的布局/比例自动拉起并贴边排好 VS Code、浏览器与 Gemini 侧窗）。
+  在当前用户桌面创建「一键并排工作台」无黑框快捷方式后退出（双击直接按已保存的布局/比例自动拉起并贴边排好 VS Code、浏览器与 Gemini 侧窗）。
 .PARAMETER WorkspaceShortcutName
   工作台桌面快捷方式名称（不含 .lnk），默认 "PC Remote 工作台"。
 #>

@@ -39,6 +39,7 @@
 - [Tunnel Supervisor](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/_tunnel_runner.py): Headless Cloudflare Tunnel runner using `--token-file`, Windows system proxy inheritance, IPv4/HTTP2, and log rotation
 - [Gateway Runner](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/_gateway_runner.py): Headless `pythonw.exe` gateway launcher with rotating logs
 - [Detached Job Runner](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/_job_runner.py): Detached `CREATE_NO_WINDOW` command executor with streaming logs and `PYTHONPATH` restoration
+- [Desktop Workspace Tiler](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/_desktop_tile.py): DPI/DWM-aware side-by-side desktop window tiler (VS Code, browser, Gemini side window) with optional linked auto-fill resize watcher
 - [Native Messaging Host](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/src/pc_remote/native_host.py): Loopback TCP bridge between Chromium MV3 extension and local gateway
 
 ## Built-in MCP Tools
@@ -64,7 +65,7 @@
 
 ## PowerShell Scripts
 
-- [Desktop GUI Switch](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/mcp-switch.ps1): Pure user-mode WinForms start/stop console, desktop shortcut creator, live PID monitor, and Gemini standalone side-window launcher
+- [Desktop GUI Switch](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/mcp-switch.ps1): Pure user-mode WinForms start/stop console, desktop shortcut creator, live PID monitor, multi-account Gemini side-window launcher, and side-by-side workspace tiler with optional linked auto-fill
 - [CLI Installer](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/install-cli.ps1): Registers user-level `pc-remote` CLI shim on `PATH`
 - [VS Code Extension Installer](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/install-vscode.ps1): Zero-dependency `.vsix` packager and installer
 - [Task Scheduler Installer](https://raw.githubusercontent.com/DiorsYou/gemini-mcp-remote/main/scripts/install-tasks.ps1): Registers user-level headless gateway and tunnel scheduled tasks
