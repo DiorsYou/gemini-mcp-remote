@@ -517,28 +517,78 @@ $tblTools.Controls.Add($btnUi, 0, 0)
 $PrefsPath = Join-Path $Root 'state\mcp-switch-prefs.json'
 $BrowserModes = @('ask', 'chrome', 'edge', 'default')
 $BrowserLabels = @('每次询问', 'Chrome (独立窗)', 'Edge (独立窗)', '系统默认浏览器')
-$script:suppressBrowserSave = $false
+$AccountValues = @('default', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9')
+$AccountLabels = @('默认 (/app)', '账号 0 (/u/0)', '账号 1 (/u/1)', '账号 2 (/u/2)', '账号 3 (/u/3)', '账号 4 (/u/4)', '账号 5 (/u/5)', '账号 6 (/u/6)', '账号 7 (/u/7)', '账号 8 (/u/8)', '账号 9 (/u/9)')
+$script:suppressPrefSave = $false
 
-function Get-BrowserPref {
+function Get-SwitchPrefs {
+    $browser = 'ask'
+    $account = 'default'
+    $profile = ''
     try {
         if (Test-Path -LiteralPath $PrefsPath -PathType Leaf) {
             $obj = Get-Content -LiteralPath $PrefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $val = [string]$obj.gemini_browser
-            if ($val -in $BrowserModes) { return $val }
+            if ($obj.PSObject.Properties['gemini_browser']) {
+                $bVal = [string]$obj.gemini_browser
+                if ($bVal -in $BrowserModes) { $browser = $bVal }
+            }
+            if ($obj.PSObject.Properties['gemini_account'] -and $null -ne $obj.gemini_account) {
+                $aVal = ([string]$obj.gemini_account).Trim()
+                if ($aVal -in $AccountValues) { $account = $aVal }
+            }
+            if ($obj.PSObject.Properties['browser_profile'] -and $null -ne $obj.browser_profile) {
+                $profile = ([string]$obj.browser_profile).Trim()
+            }
         }
     } catch {}
-    return 'ask'
+    [pscustomobject]@{
+        Browser = $browser
+        Account = $account
+        Profile = $profile
+    }
 }
 
-function Save-BrowserPref([string]$Mode) {
+function Save-SwitchPrefs {
+    param(
+        [string]$Browser,
+        [string]$Account,
+        [string]$Profile
+    )
     try {
+        $cur = Get-SwitchPrefs
+        $finalBrowser = if ($PSBoundParameters.ContainsKey('Browser') -and ($Browser -in $BrowserModes)) { $Browser } else { $cur.Browser }
+        $finalAccount = if ($PSBoundParameters.ContainsKey('Account') -and ($Account -in $AccountValues)) { $Account } else { $cur.Account }
+        $finalProfile = if ($PSBoundParameters.ContainsKey('Profile')) { $Profile } else { $cur.Profile }
+
         $dir = Split-Path -Parent $PrefsPath
         if (-not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
         }
-        $json = (@{ gemini_browser = $Mode } | ConvertTo-Json -Compress)
+        $payload = [ordered]@{
+            gemini_browser = $finalBrowser
+            gemini_account = $finalAccount
+        }
+        if ($finalProfile) {
+            $payload.browser_profile = $finalProfile
+        }
+        $json = ($payload | ConvertTo-Json -Compress)
         [IO.File]::WriteAllText($PrefsPath, $json, [Text.UTF8Encoding]::new($false))
     } catch {}
+}
+
+function Get-GeminiUrl([string]$AccountVal) {
+    if ($AccountVal -match '^\d+$') {
+        return "https://gemini.google.com/u/$AccountVal/app"
+    }
+    return 'https://gemini.google.com/app'
+}
+
+function Extract-ExeFromRegCommand([string]$RawCmd) {
+    if (-not $RawCmd) { return $null }
+    $t = $RawCmd.Trim()
+    if ($t -match '^"([^"]+?\.exe)"') { return $Matches[1] }
+    if ($t -match '^([^\s"]+?\.exe)(?:\s|$)') { return $Matches[1] }
+    return $t.Trim('"')
 }
 
 function Find-InstalledBrowsers {
@@ -548,11 +598,23 @@ function Find-InstalledBrowsers {
     $chromeCandidates = New-Object System.Collections.Generic.List[string]
     foreach ($regPath in @(
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe',
-        'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'
     )) {
         try {
             $val = (Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue).'(default)'
             if ($val) { $chromeCandidates.Add($val.Trim('"')) }
+        } catch {}
+    }
+    foreach ($smiPath in @(
+        'HKCU:\Software\Clients\StartMenuInternet\Google Chrome\shell\open\command',
+        'HKLM:\Software\Clients\StartMenuInternet\Google Chrome\shell\open\command',
+        'HKLM:\Software\WOW6432Node\Clients\StartMenuInternet\Google Chrome\shell\open\command'
+    )) {
+        try {
+            $val = (Get-ItemProperty -LiteralPath $smiPath -ErrorAction SilentlyContinue).'(default)'
+            $exe = Extract-ExeFromRegCommand $val
+            if ($exe) { $chromeCandidates.Add($exe) }
         } catch {}
     }
     foreach ($p in @(
@@ -567,11 +629,23 @@ function Find-InstalledBrowsers {
     $edgeCandidates = New-Object System.Collections.Generic.List[string]
     foreach ($regPath in @(
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe',
-        'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe'
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe'
     )) {
         try {
             $val = (Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue).'(default)'
             if ($val) { $edgeCandidates.Add($val.Trim('"')) }
+        } catch {}
+    }
+    foreach ($smiPath in @(
+        'HKCU:\Software\Clients\StartMenuInternet\Microsoft Edge\shell\open\command',
+        'HKLM:\Software\Clients\StartMenuInternet\Microsoft Edge\shell\open\command',
+        'HKLM:\Software\WOW6432Node\Clients\StartMenuInternet\Microsoft Edge\shell\open\command'
+    )) {
+        try {
+            $val = (Get-ItemProperty -LiteralPath $smiPath -ErrorAction SilentlyContinue).'(default)'
+            $exe = Extract-ExeFromRegCommand $val
+            if ($exe) { $edgeCandidates.Add($exe) }
         } catch {}
     }
     foreach ($p in @(
@@ -586,46 +660,115 @@ function Find-InstalledBrowsers {
 }
 
 function Show-BrowserPickerDialog {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Installed,
+        [string]$CurrentAccount = 'default'
+    )
+
+    $choices = New-Object System.Collections.Generic.List[object]
+    $detectedNames = New-Object System.Collections.Generic.List[string]
+    if ($Installed.Chrome) {
+        $choices.Add([pscustomobject]@{ Mode = 'chrome'; Label = '使用 Chrome' })
+        $detectedNames.Add('Chrome')
+    }
+    if ($Installed.Edge) {
+        $choices.Add([pscustomobject]@{ Mode = 'edge'; Label = '使用 Edge' })
+        $detectedNames.Add('Edge')
+    }
+    if ($choices.Count -eq 0) {
+        $choices.Add([pscustomobject]@{ Mode = 'default'; Label = '使用系统默认浏览器' })
+    }
+
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = '选择 Gemini 侧窗浏览器'
     $dlg.StartPosition = 'CenterParent'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
-    $dlg.ClientSize = New-Object System.Drawing.Size(380, 142)
+    $dlg.ClientSize = New-Object System.Drawing.Size(392, 178)
     $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
 
+    $detectedHint = if ($detectedNames.Count -gt 0) {
+        "当前已检测到：$($detectedNames.ToArray() -join '、')（新装浏览器下次会自动识别）"
+    } else {
+        '未检测到官方 Chrome 或 Edge，将通过系统默认浏览器打开'
+    }
+
     $lbl = New-Object System.Windows.Forms.Label
-    $lbl.Text = "请选择本次打开 Gemini 独立侧窗的浏览器：`r`n（默认每次都可选；如需固定某一个，可在主界面下拉框切换）"
-    $lbl.Location = New-Object System.Drawing.Point(18, 16)
-    $lbl.Size = New-Object System.Drawing.Size(344, 58)
+    $lbl.Text = "请选择本次打开 Gemini 独立侧窗的浏览器：`r`n$detectedHint"
+    $lbl.Location = New-Object System.Drawing.Point(18, 14)
+    $lbl.Size = New-Object System.Drawing.Size(356, 48)
     $dlg.Controls.Add($lbl)
 
-    $script:pickedBrowser = $null
-    $bChrome = New-Object System.Windows.Forms.Button
-    $bChrome.Text = '使用 Chrome'
-    $bChrome.Location = New-Object System.Drawing.Point(18, 88)
-    $bChrome.Size = New-Object System.Drawing.Size(108, 34)
-    $bChrome.Add_Click({ $script:pickedBrowser = 'chrome'; $dlg.Close() })
-    $dlg.Controls.Add($bChrome)
+    $lblAcc = New-Object System.Windows.Forms.Label
+    $lblAcc.Text = 'Google 账号:'
+    $lblAcc.Location = New-Object System.Drawing.Point(18, 74)
+    $lblAcc.Size = New-Object System.Drawing.Size(86, 20)
+    $dlg.Controls.Add($lblAcc)
 
-    $bEdge = New-Object System.Windows.Forms.Button
-    $bEdge.Text = '使用 Edge'
-    $bEdge.Location = New-Object System.Drawing.Point(136, 88)
-    $bEdge.Size = New-Object System.Drawing.Size(108, 34)
-    $bEdge.Add_Click({ $script:pickedBrowser = 'edge'; $dlg.Close() })
-    $dlg.Controls.Add($bEdge)
+    $dlgCmbAcc = New-Object System.Windows.Forms.ComboBox
+    $dlgCmbAcc.DropDownStyle = 'DropDownList'
+    $dlgCmbAcc.Location = New-Object System.Drawing.Point(108, 70)
+    $dlgCmbAcc.Size = New-Object System.Drawing.Size(134, 24)
+    foreach ($label in $AccountLabels) { [void]$dlgCmbAcc.Items.Add($label) }
+    $accIdx = [Array]::IndexOf($AccountValues, $CurrentAccount)
+    $dlgCmbAcc.SelectedIndex = if ($accIdx -ge 0) { $accIdx } else { 0 }
+    $dlg.Controls.Add($dlgCmbAcc)
+
+    $lblAccPreview = New-Object System.Windows.Forms.Label
+    $lblAccPreview.ForeColor = [System.Drawing.Color]::FromArgb(95, 102, 114)
+    $lblAccPreview.Location = New-Object System.Drawing.Point(248, 74)
+    $lblAccPreview.Size = New-Object System.Drawing.Size(128, 20)
+    $lblAccPreview.Text = if ($CurrentAccount -match '^\d+$') { "/u/$CurrentAccount/app" } else { '/app' }
+    $dlg.Controls.Add($lblAccPreview)
+
+    $dlgCmbAcc.Add_SelectedIndexChanged({
+        $v = if ($dlgCmbAcc.SelectedIndex -ge 0) { $AccountValues[$dlgCmbAcc.SelectedIndex] } else { 'default' }
+        $lblAccPreview.Text = if ($v -match '^\d+$') { "/u/$v/app" } else { '/app' }
+    })
+
+    $script:pickedResult = $null
+    $totalButtons = $choices.Count + 1
+    $marginX = 18
+    $gapX = 12
+    $availW = 392 - ($marginX * 2) - ($gapX * ($totalButtons - 1))
+    $btnW = [int][Math]::Floor($availW / $totalButtons)
+    $firstBrowserBtn = $null
+
+    for ($i = 0; $i -lt $choices.Count; $i++) {
+        $ch = $choices[$i]
+        $btn = New-Object System.Windows.Forms.Button
+        $btn.Text = $ch.Label
+        $btn.Tag = $ch.Mode
+        $btn.Location = New-Object System.Drawing.Point(($marginX + $i * ($btnW + $gapX)), 120)
+        $btn.Size = New-Object System.Drawing.Size($btnW, 36)
+        $btn.Add_Click({
+            param($s, $e)
+            $selAcc = if ($dlgCmbAcc.SelectedIndex -ge 0) { $AccountValues[$dlgCmbAcc.SelectedIndex] } else { 'default' }
+            $script:pickedResult = [pscustomobject]@{
+                Mode    = [string]$s.Tag
+                Account = $selAcc
+            }
+            $dlg.Close()
+        })
+        $dlg.Controls.Add($btn)
+        if ($null -eq $firstBrowserBtn) { $firstBrowserBtn = $btn }
+    }
 
     $bCancel = New-Object System.Windows.Forms.Button
     $bCancel.Text = '取消'
-    $bCancel.Location = New-Object System.Drawing.Point(254, 88)
-    $bCancel.Size = New-Object System.Drawing.Size(108, 34)
-    $bCancel.Add_Click({ $script:pickedBrowser = $null; $dlg.Close() })
+    $bCancel.Location = New-Object System.Drawing.Point(($marginX + $choices.Count * ($btnW + $gapX)), 120)
+    $bCancel.Size = New-Object System.Drawing.Size($btnW, 36)
+    $bCancel.Add_Click({ $script:pickedResult = $null; $dlg.Close() })
     $dlg.Controls.Add($bCancel)
+
+    if ($firstBrowserBtn) { $dlg.AcceptButton = $firstBrowserBtn }
+    $dlg.CancelButton = $bCancel
 
     [void]$dlg.ShowDialog($form)
     $dlg.Dispose()
-    return $script:pickedBrowser
+    return $script:pickedResult
 }
 
 $btnGemini = New-Object System.Windows.Forms.Button
@@ -635,27 +778,32 @@ $btnGemini.Margin = New-Object System.Windows.Forms.Padding(2, 0, 2, 0)
 $btnGemini.Add_Click({
     try {
         $installed = Find-InstalledBrowsers
-        $mode = if ($cmbBrowser -and $cmbBrowser.SelectedIndex -ge 0) { $BrowserModes[$cmbBrowser.SelectedIndex] } else { Get-BrowserPref }
+        $prefs = Get-SwitchPrefs
+        $mode = if ($cmbBrowser -and $cmbBrowser.SelectedIndex -ge 0) { $BrowserModes[$cmbBrowser.SelectedIndex] } else { $prefs.Browser }
+        $account = if ($cmbAccount -and $cmbAccount.SelectedIndex -ge 0) { $AccountValues[$cmbAccount.SelectedIndex] } else { $prefs.Account }
 
         if ($mode -eq 'ask') {
-            if ($installed.Chrome -and $installed.Edge) {
-                $picked = Show-BrowserPickerDialog
-                if (-not $picked) { return }
-                $mode = $picked
-            } elseif ($installed.Chrome) {
-                $mode = 'chrome'
-            } elseif ($installed.Edge) {
-                $mode = 'edge'
-            } else {
-                $mode = 'default'
+            $picked = Show-BrowserPickerDialog -Installed $installed -CurrentAccount $account
+            if (-not $picked) { return }
+            $mode = $picked.Mode
+            if ($picked.Account -and ($picked.Account -ne $account)) {
+                $account = $picked.Account
+                Save-SwitchPrefs -Account $account
+                $accIdx = [Array]::IndexOf($AccountValues, $account)
+                if ($cmbAccount -and $accIdx -ge 0) {
+                    $script:suppressPrefSave = $true
+                    try { $cmbAccount.SelectedIndex = $accIdx } finally { $script:suppressPrefSave = $false }
+                }
             }
         }
 
+        $geminiUrl = Get-GeminiUrl $account
+
         if ($mode -eq 'default') {
-            Start-Process 'https://gemini.google.com/app'
-            $lblStatusLine.Text = '已用系统默认浏览器打开 Gemini'
+            Start-Process $geminiUrl
+            $lblStatusLine.Text = "已用系统默认浏览器打开 Gemini ($geminiUrl)"
             $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(20, 125, 65)
-            Append-Log '已按选择使用系统默认浏览器打开 https://gemini.google.com/app。'
+            Append-Log "已按选择使用系统默认浏览器打开 $geminiUrl。"
             return
         }
 
@@ -663,18 +811,25 @@ $btnGemini.Add_Click({
         $targetName = if ($mode -eq 'chrome') { 'Chrome' } else { 'Edge' }
 
         if (-not $targetExe) {
-            $lblStatusLine.Text = "未检测到 $targetName，请在下方下拉框切换浏览器"
+            $lblStatusLine.Text = "未检测到官方 $targetName，请在下方下拉框切换浏览器"
             $lblStatusLine.ForeColor = [System.Drawing.Color]::Firebrick
-            Append-Log "未在本机找到 $targetName 可执行文件，请在右侧下拉框改选其他浏览器。"
+            Append-Log "未在本机找到官方 $targetName 可执行文件，请在右侧下拉框改选其他浏览器。"
             return
         }
 
         $procName = if ($mode -eq 'chrome') { 'chrome' } else { 'msedge' }
-        $launched = Start-Process -FilePath $targetExe -ArgumentList @('--new-window', '--app=https://gemini.google.com/app') -PassThru
+        $launchArgs = New-Object System.Collections.Generic.List[string]
+        if ($prefs.Profile) {
+            $launchArgs.Add("--profile-directory=$($prefs.Profile)")
+        }
+        $launchArgs.Add('--new-window')
+        $launchArgs.Add("--app=$geminiUrl")
+
+        $launched = Start-Process -FilePath $targetExe -ArgumentList ($launchArgs.ToArray()) -PassThru
         $launchPid = if ($launched) { $launched.Id } else { 0 }
         $lblStatusLine.Text = "正在通过 $targetName 打开 Gemini 独立侧窗 (PID=$launchPid)..."
         $lblStatusLine.ForeColor = [System.Drawing.Color]::FromArgb(40, 90, 180)
-        Append-Log "已通过 $targetName 启动 Gemini 独立应用窗口 (PID=$launchPid)：$targetExe"
+        Append-Log "已通过 $targetName 启动 Gemini 独立应用窗口 (PID=$launchPid)：$geminiUrl"
 
         $checkCtx = [pscustomobject]@{
             Proc     = $launched
@@ -773,46 +928,73 @@ $btnRefresh.Dock = 'Fill'
 $btnRefresh.Margin = New-Object System.Windows.Forms.Padding(3, 0, 0, 0)
 $tblTools.Controls.Add($btnRefresh, 4, 0)
 
-# Log header + browser preference selector + copy button
+# Log header + browser & account preference selectors + copy button
+$initPrefs = Get-SwitchPrefs
+
 $lblLogHeader = New-Object System.Windows.Forms.Label
-$lblLogHeader.Text = '运行日志与错误详情：'
+$lblLogHeader.Text = '运行日志:'
 $lblLogHeader.ForeColor = [System.Drawing.Color]::FromArgb(80, 86, 98)
 $lblLogHeader.Location = New-Object System.Drawing.Point(20, 267)
-$lblLogHeader.Size = New-Object System.Drawing.Size(150, 20)
+$lblLogHeader.Size = New-Object System.Drawing.Size(66, 20)
 $lblLogHeader.Anchor = 'Top, Left'
 $form.Controls.Add($lblLogHeader)
 
 $lblBrowserPref = New-Object System.Windows.Forms.Label
-$lblBrowserPref.Text = '侧窗浏览器:'
+$lblBrowserPref.Text = '侧窗:'
 $lblBrowserPref.ForeColor = [System.Drawing.Color]::FromArgb(80, 86, 98)
-$lblBrowserPref.Location = New-Object System.Drawing.Point(216, 267)
-$lblBrowserPref.Size = New-Object System.Drawing.Size(74, 20)
+$lblBrowserPref.Location = New-Object System.Drawing.Point(136, 267)
+$lblBrowserPref.Size = New-Object System.Drawing.Size(38, 20)
 $lblBrowserPref.Anchor = 'Top, Right'
 $form.Controls.Add($lblBrowserPref)
 
 $cmbBrowser = New-Object System.Windows.Forms.ComboBox
 $cmbBrowser.DropDownStyle = 'DropDownList'
-$cmbBrowser.Location = New-Object System.Drawing.Point(292, 263)
-$cmbBrowser.Size = New-Object System.Drawing.Size(160, 24)
+$cmbBrowser.Location = New-Object System.Drawing.Point(176, 263)
+$cmbBrowser.Size = New-Object System.Drawing.Size(126, 24)
 $cmbBrowser.Anchor = 'Top, Right'
 foreach ($label in $BrowserLabels) { [void]$cmbBrowser.Items.Add($label) }
-$initMode = Get-BrowserPref
-$initIdx = [Array]::IndexOf($BrowserModes, $initMode)
+$initIdx = [Array]::IndexOf($BrowserModes, $initPrefs.Browser)
 $cmbBrowser.SelectedIndex = if ($initIdx -ge 0) { $initIdx } else { 0 }
 $cmbBrowser.Add_SelectedIndexChanged({
-    if ($script:suppressBrowserSave) { return }
+    if ($script:suppressPrefSave) { return }
     if ($cmbBrowser.SelectedIndex -ge 0) {
         $m = $BrowserModes[$cmbBrowser.SelectedIndex]
-        Save-BrowserPref $m
+        Save-SwitchPrefs -Browser $m
         Append-Log "已记住本机侧窗浏览器：$($BrowserLabels[$cmbBrowser.SelectedIndex])"
     }
 })
 $form.Controls.Add($cmbBrowser)
 
+$lblAccountPref = New-Object System.Windows.Forms.Label
+$lblAccountPref.Text = '账号:'
+$lblAccountPref.ForeColor = [System.Drawing.Color]::FromArgb(80, 86, 98)
+$lblAccountPref.Location = New-Object System.Drawing.Point(308, 267)
+$lblAccountPref.Size = New-Object System.Drawing.Size(38, 20)
+$lblAccountPref.Anchor = 'Top, Right'
+$form.Controls.Add($lblAccountPref)
+
+$cmbAccount = New-Object System.Windows.Forms.ComboBox
+$cmbAccount.DropDownStyle = 'DropDownList'
+$cmbAccount.Location = New-Object System.Drawing.Point(348, 263)
+$cmbAccount.Size = New-Object System.Drawing.Size(106, 24)
+$cmbAccount.Anchor = 'Top, Right'
+foreach ($label in $AccountLabels) { [void]$cmbAccount.Items.Add($label) }
+$initAccIdx = [Array]::IndexOf($AccountValues, $initPrefs.Account)
+$cmbAccount.SelectedIndex = if ($initAccIdx -ge 0) { $initAccIdx } else { 0 }
+$cmbAccount.Add_SelectedIndexChanged({
+    if ($script:suppressPrefSave) { return }
+    if ($cmbAccount.SelectedIndex -ge 0) {
+        $a = $AccountValues[$cmbAccount.SelectedIndex]
+        Save-SwitchPrefs -Account $a
+        Append-Log "已记住本机 Gemini 账号：$(Get-GeminiUrl $a)"
+    }
+})
+$form.Controls.Add($cmbAccount)
+
 $btnCopy = New-Object System.Windows.Forms.Button
 $btnCopy.Text = '复制信息'
-$btnCopy.Location = New-Object System.Drawing.Point(460, 262)
-$btnCopy.Size = New-Object System.Drawing.Size(80, 25)
+$btnCopy.Location = New-Object System.Drawing.Point(462, 262)
+$btnCopy.Size = New-Object System.Drawing.Size(78, 25)
 $btnCopy.Anchor = 'Top, Right'
 $form.Controls.Add($btnCopy)
 
@@ -1076,17 +1258,19 @@ $form.Add_Shown({
 })
 $form.Add_FormClosing({
     $script:closing = $true
-    $timer.Stop()
-    foreach ($ft in @($script:focusTimers)) {
-        try { $ft.Stop() } catch {}
-        try {
-            if ($ft.Tag -and $ft.Tag.Proc) { $ft.Tag.Proc.Dispose() }
-        } catch {}
-        try { $ft.Dispose() } catch {}
-    }
-    $script:focusTimers.Clear()
-    Dispose-BgTask $script:statusTask
-    Dispose-BgTask $script:actionTask
+    try { $timer.Stop() } catch {}
+    try {
+        foreach ($ft in $script:focusTimers.ToArray()) {
+            try { $ft.Stop() } catch {}
+            try {
+                if ($ft.Tag -and $ft.Tag.Proc) { $ft.Tag.Proc.Dispose() }
+            } catch {}
+            try { $ft.Dispose() } catch {}
+        }
+        $script:focusTimers.Clear()
+    } catch {}
+    try { Dispose-BgTask $script:statusTask } catch {}
+    try { Dispose-BgTask $script:actionTask } catch {}
     $script:statusTask = $null
     $script:actionTask = $null
 })
