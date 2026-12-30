@@ -137,10 +137,10 @@ Choose whichever mode fits your workflow:
 - **Desktop GUI switch (on-demand start/stop, no Task Scheduler required):**
   ```powershell
   .\scripts\mcp-switch.ps1 -CreateShortcut
-  # Optional custom desktop icon name:
-  .\scripts\mcp-switch.ps1 -CreateShortcut -ShortcutName "MCP Switch"
+  # Optional custom desktop icon name / also create a standalone one-click side-by-side workspace shortcut:
+  .\scripts\mcp-switch.ps1 -CreateShortcut -CreateWorkspaceShortcut
   ```
-  Places a zero-flash shortcut on your Desktop. Double-click it to open a resizable, single-instance WinForms panel that starts/stops the gateway and Cloudflare Tunnel as pure user-mode background processes (remains running after closing the window), opens a standalone Chrome/Edge Gemini side window, launches `/ui`, generates pairing codes, and runs self-tests.
+  Places a zero-flash shortcut on your Desktop. Double-click it to open a resizable, single-instance WinForms panel that starts/stops the gateway and Cloudflare Tunnel as pure user-mode background processes (remains running after closing the window), opens a standalone Chrome/Edge Gemini side window (with `/u/0`–`/u/9` multi-account selector), auto-tiles VS Code / browser / Gemini side-by-side with customizable ratios (`并排工作台`, windows remain freely resizable), launches `/ui`, generates pairing codes, and runs self-tests.
 - **Background auto-start via Task Scheduler (headless, user-level):**
   ```powershell
   .\scripts\install-tasks.ps1

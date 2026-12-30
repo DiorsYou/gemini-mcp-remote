@@ -137,10 +137,10 @@ Cloudflare Tunnel 详细配置与 Windows 常见问题（如根证书与系统�
 - **桌面一键图形开关（按需随时启停，无需注册计划任务）：**
   ```powershell
   .\scripts\mcp-switch.ps1 -CreateShortcut
-  # 可选自定义桌面图标名称：
-  .\scripts\mcp-switch.ps1 -CreateShortcut -ShortcutName "MCP 开关"
+  # 也可同时在桌面建一个独立的“一键并排工作台”图标：
+  .\scripts\mcp-switch.ps1 -CreateShortcut -CreateWorkspaceShortcut
   ```
-  在桌面生成无黑框快捷方式，双击弹出可缩放、单实例的 WinForms 面板：以纯用户态后台进程一键启停网关与 Cloudflare 隧道（关闭开关窗口后服务仍保持后台运行，不触发安全软件对计划任务的拦截），并集成 Chrome/Edge Gemini 独立侧窗、打开 `/ui`、生成配对码和公网自检。
+  在桌面生成无黑框快捷方式，双击弹出可缩放、单实例的 WinForms 面板：以纯用户态后台进程一键启停网关与 Cloudflare 隧道（关闭开关窗口后服务仍保持后台运行，不触发安全软件对计划任务的拦截），集成 Chrome/Edge Gemini 独立侧窗（支持 `/u/0`–`/u/9` 多账号选择）、**一键并排工作台**（支持 VS Code + Gemini、浏览器 + VS Code、三列工作台三种预设与可调分屏比例，像素级贴边且仍可自由拖动改大小）、打开 `/ui`、生成配对码和公网自检。
 - **Windows 计划任务后台自启（无黑框、普通用户权限）：**
   ```powershell
   .\scripts\install-tasks.ps1
