@@ -14,7 +14,7 @@
 - **面向长会话加固的 OAuth 2.1** — 完整实现 RFC 9728 / RFC 8414 / RFC 7591（DCR）+ PKCE S256 + 10 分钟一次性配对码；访问令牌有效期 2 小时，配合 5 分钟 `refresh_token` 轮换宽限期，可容忍隧道闪断、多节点并发刷新与网关短暂重启而不掉线，同时跨进程 `pc-remote revoke` 即时生效。
 - **本机独占控制面板（`/ui`）** — 仅限回环地址访问 `http://127.0.0.1:18731/ui`，提供一键暂停全部远程调用（Kill Switch）、当前会话内动态切换权限档位（内存生效、重启后恢复 `config.toml` 配置；切到 `full` 时自动启动浏览器桥接）、生成配对码、撤销令牌与实时审计日志查看。
 - **后台静默无黑框运行** — 通过当前用户级 Windows 计划任务在 `pythonw.exe` 下无黑框保活；所有工具子进程（`git`、`rg`、PowerShell/cmd 后台任务、`taskkill`、`cloudflared`、Toast 通知）均启用 `CREATE_NO_WINDOW`，使用期间不向桌面弹黑色终端框。
-- **全局 `pc-remote` CLI 与桌面图形开关** — `install-cli.ps1` 仅暴露 `bin\pc-remote.cmd`（不污染全局 Python/venv），在任意目录执行都能自动发现 `config.toml`；附带可缩放全异步 WinForms 桌面开关（`scripts/mcp-switch.ps1`），采用纯用户态进程直接启停（避免安全软件拦截计划任务注册），并支持一键打开 Gemini 独立侧窗。
+- **全局 `pc-remote` CLI 与双语桌面图形开关** — `install-cli.ps1` 仅暴露 `bin\pc-remote.cmd`（不污染全局 Python/venv），在任意目录执行都能自动发现 `config.toml`；附带可缩放、支持中英一键切换（`EN / 中文`）的全异步 WinForms 桌面开关（`scripts/mcp-switch.ps1`），采用纯用户态进程直接启停（避免安全软件拦截计划任务注册），集成多账号 Gemini 独立侧窗与可自定义列顺序的一键并排工作台。
 - **VS Code 伴生扩展（`vscode-extension/`）** — 零依赖纯本地扩展（`scripts/install-vscode.ps1` 一键安装），将当前文件、光标行号、鼠标选中代码、打开的标签页与红线报错静默同步到 `state\vscode_context.json`（零网络/零 API，受工作区沙箱与敏感文件规则双重保护），搭配右侧 Gemini 网页窗口实现“选中即问”。
 - **自愈式 Cloudflare 隧道守护** — 自动继承 Windows 系统代理并豁免 `127.0.0.1,localhost,::1`，通过 `--token-file` 传入令牌（避免明文暴露在进程命令行），强制 `--protocol http2 --edge-ip-version 4`，内置进程退避重连守护、Windows Job Object 防孤儿进程清理，以及带时间戳的自动轮转日志。
 - **可扩展架构** — 支持 `plugins/` 目录热加载自定义工具，并预留 Windows Child Session 子桌面后端与工作区 `host` 多机路由字段。
@@ -140,7 +140,7 @@ Cloudflare Tunnel 详细配置与 Windows 常见问题（如根证书与系统�
   # 也可同时在桌面建一个独立的“一键并排工作台”图标：
   .\scripts\mcp-switch.ps1 -CreateShortcut -CreateWorkspaceShortcut
   ```
-  在桌面生成无黑框快捷方式，双击弹出可缩放、单实例的 WinForms 面板：以纯用户态后台进程一键启停网关与 Cloudflare 隧道（关闭开关窗口后服务仍保持后台运行，不触发安全软件对计划任务的拦截），集成 Chrome/Edge Gemini 独立侧窗（支持 `/u/0`–`/u/9` 多账号选择）、**一键并排工作台**（支持 VS Code + Gemini、浏览器 + VS Code、三列工作台三种预设、可调分屏比例与可选**联动铺满开关**——开启后拖动窗口交界边自动贴满全屏，关闭任意一个窗口自动结束联动；关闭开关则保持完全自由拖动）、打开 `/ui`、生成配对码和公网自检。
+  在桌面生成无黑框快捷方式，双击弹出可缩放、单实例的 WinForms 面板（内置**中 / 英双语一键切换**，默认跟随系统语言，也支持 `-Lang zh|en`）：以纯用户态后台进程一键启停网关与 Cloudflare 隧道（关闭开关窗口后服务仍保持后台运行，不触发安全软件对计划任务的拦截），集成 Chrome/Edge Gemini 独立侧窗（支持 `/u/0`–`/u/9` 多账号选择）、**一键并排工作台**（内置 VS Code + Gemini、浏览器 + Gemini 刷题、浏览器 + VS Code、三列工作台 4 种预设，支持自由调整每列窗口与一键左右对调、可调分屏比例，以及可选**联动铺满开关**——开启后拖动窗口交界边自动贴满全屏，关闭任意一个窗口自动结束联动；关闭开关则保持完全自由拖动）、打开 `/ui`、生成配对码和公网自检。
 - **Windows 计划任务后台自启（无黑框、普通用户权限）：**
   ```powershell
   .\scripts\install-tasks.ps1
@@ -245,7 +245,7 @@ Cloudflare Tunnel 详细配置与 Windows 常见问题（如根证书与系统�
 | `install-cli.ps1` | 注册 / 卸载（`-Uninstall`）全局 `pc-remote` 命令 |
 | `install-vscode.ps1` | 安装 / 卸载（`-Uninstall`）本地 VS Code 上下文同步伴生扩展 |
 | `install-tasks.ps1` | 注册 / 卸载（`-Unregister`）登录后无黑框自启与保活计划任务 |
-| `mcp-switch.ps1` | 可缩放全异步 WinForms 桌面开关（`-CreateShortcut` 创建桌面图标；纯用户态启停 + 一键 Gemini 侧窗） |
+| `mcp-switch.ps1` | 中英双语可缩放全异步 WinForms 桌面开关（`-CreateShortcut`、`-CreateWorkspaceShortcut`、`-Lang zh\|en`；纯用户态启停、多账号 Gemini 侧窗与可自由换序的一键并排工作台） |
 | `start-gateway.ps1` | 前台启动本地网关 |
 | `start-tunnel-token.ps1` | 使用 Cloudflare Dashboard Token 启动固定隧道（`-ResetToken` 重置） |
 | `start-tunnel-cloudflare.ps1` | 使用 `tunnel.yml` 启动 Cloudflare 隧道 |
@@ -272,6 +272,7 @@ Cloudflare Tunnel 详细配置与 Windows 常见问题（如根证书与系统�
 │   ├── _gateway_runner.py           # 无黑框网关启动器（含日志轮转）
 │   ├── _tunnel_runner.py            # 无黑框 IPv4 Cloudflare 隧道退避自愈守护
 │   ├── _job_runner.py               # 脱离请求的后台命令执行器
+│   ├── _desktop_tile.py             # DPI/DWM 像素级一键并排工作台与联动铺满守护
 │   ├── cli.py                       # CLI 入口与 config.toml 自动发现
 │   └── tools/
 │       ├── workspace.py             # 工作区注册与列表（预留多机 host 字段）

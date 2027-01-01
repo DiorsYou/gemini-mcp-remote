@@ -14,7 +14,7 @@ A Windows remote MCP (Model Context Protocol) gateway built with Python (`uv`) a
 - **OAuth 2.1 Designed for Long Sessions** — Full RFC 9728 / RFC 8414 / RFC 7591 (DCR) + PKCE S256 + 10-minute one-time pairing codes. Uses a 2-hour access token TTL and a 5-minute refresh-token rotation grace period to survive tunnel blips, concurrent multi-node refreshes, and brief gateway restarts without disconnecting, while keeping `pc-remote revoke` immediate across processes.
 - **Local-Only Control Panel (`/ui`)** — Loopback-only dashboard at `http://127.0.0.1:18731/ui` with a one-click Kill Switch (pause/resume all remote calls), session-scoped permission switching (in-memory, resets on restart; switching to `full` starts the browser bridge dynamically), pairing code generation, token revocation, and real-time audit logs.
 - **Silent Background Execution** — Runs headlessly under `pythonw.exe` via Windows Task Scheduler (user-level, no admin required), with `CREATE_NO_WINDOW` applied across tool subprocesses (`git`, `rg`, PowerShell/cmd jobs, `taskkill`, `cloudflared`, and desktop notifications) to avoid console popups.
-- **Global CLI & Desktop Switch** — Install a user-level `pc-remote` command (without exposing `.venv\Scripts` on `PATH`) that auto-discovers `config.toml` from any directory, plus a resizable async WinForms desktop switch (`scripts/mcp-switch.ps1`) that launches pure user-mode background processes (avoiding AV/Task Scheduler blocks) and includes a one-click Gemini standalone side-window launcher.
+- **Global CLI & Bilingual Desktop Switch** — Install a user-level `pc-remote` command (without exposing `.venv\Scripts` on `PATH`) that auto-discovers `config.toml` from any directory, plus a resizable, bilingual (`EN / 中文`) async WinForms desktop switch (`scripts/mcp-switch.ps1`) that launches pure user-mode background processes (avoiding AV/Task Scheduler blocks), opens a multi-account Gemini standalone side window, and auto-tiles VS Code / browser / Gemini with customizable column order and optional linked auto-fill.
 - **VS Code Companion Extension (`vscode-extension/`)** — Zero-dependency local extension (`scripts/install-vscode.ps1`) that syncs your active file, cursor line, selected code, open tabs, and diagnostics to `state\vscode_context.json` (zero network/API calls, workspace-sandboxed and sensitive-file filtered) so you can highlight code in VS Code and ask Gemini side-by-side.
 - **Resilient Cloudflare Tunnel Runner** — Auto-inherits Windows system proxy settings (excluding `127.0.0.1,localhost,::1`), passes the token via `--token-file` (keeping it out of process command lines), forces HTTP/2 + IPv4 edge connections (`--protocol http2 --edge-ip-version 4`), runs an in-process backoff supervisor with Windows Job Object cleanup, and writes timestamped, auto-rotating logs.
 - **Extensible Architecture** — Drop Python plugins into `plugins/`, add custom desktop backends (e.g., Windows Child Session), or route across multiple hosts via the workspace `host` field.
@@ -140,7 +140,7 @@ Choose whichever mode fits your workflow:
   # Optional custom desktop icon name / also create a standalone one-click side-by-side workspace shortcut:
   .\scripts\mcp-switch.ps1 -CreateShortcut -CreateWorkspaceShortcut
   ```
-  Places a zero-flash shortcut on your Desktop. Double-click it to open a resizable, single-instance WinForms panel that starts/stops the gateway and Cloudflare Tunnel as pure user-mode background processes (remains running after closing the window), opens a standalone Chrome/Edge Gemini side window (with `/u/0`–`/u/9` multi-account selector), auto-tiles VS Code / browser / Gemini side-by-side with customizable ratios and an optional **Linked Auto-Fill** toggle (`并排工作台`, dragging a shared border smoothly resizes the neighbor to keep the screen filled and auto-exits when any tiled window is closed), launches `/ui`, generates pairing codes, and runs self-tests.
+  Places a zero-flash shortcut on your Desktop. Double-click it to open a resizable, single-instance WinForms panel (auto-detects system UI language with an instant **EN / 中文** toggle and `-Lang zh|en` flag) that starts/stops the gateway and Cloudflare Tunnel as pure user-mode background processes (remains running after closing the window), opens a standalone Chrome/Edge Gemini side window (with `/u/0`–`/u/9` multi-account selector), auto-tiles VS Code / browser / Gemini side-by-side (`Tile Desk` / `并排工作台`, with 4 presets including Browser + Gemini, freely customizable column order & one-click left/right swap, customizable ratios, and an optional **Linked Auto-Fill** toggle that resizes the neighbor while dragging a shared border and auto-exits when any tiled window closes), launches `/ui`, generates pairing codes, and runs self-tests.
 - **Background auto-start via Task Scheduler (headless, user-level):**
   ```powershell
   .\scripts\install-tasks.ps1
@@ -245,7 +245,7 @@ All tools expose accurate MCP `annotations` (`readOnlyHint`, `destructiveHint`, 
 | `install-cli.ps1` | Register / uninstall (`-Uninstall`) global `pc-remote` CLI shim |
 | `install-vscode.ps1` | Install / uninstall (`-Uninstall`) local VS Code context-sync companion extension |
 | `install-tasks.ps1` | Register / remove (`-Unregister`) headless logon & keepalive scheduled tasks |
-| `mcp-switch.ps1` | Resizable async WinForms desktop switch (`-CreateShortcut` for Desktop; pure user-mode start/stop + Gemini app window) |
+| `mcp-switch.ps1` | Bilingual (`EN / 中文`) resizable async WinForms desktop switch (`-CreateShortcut`, `-CreateWorkspaceShortcut`, `-Lang zh\|en`; pure user-mode start/stop, multi-account Gemini side window, and customizable side-by-side workspace tiler) |
 | `start-gateway.ps1` | Run the gateway in the foreground |
 | `start-tunnel-token.ps1` | Start a Cloudflare Named Tunnel via Dashboard token (`-ResetToken` to replace) |
 | `start-tunnel-cloudflare.ps1` | Start a Cloudflare Tunnel using `tunnel.yml` |
@@ -272,6 +272,7 @@ All tools expose accurate MCP `annotations` (`readOnlyHint`, `destructiveHint`, 
 │   ├── _gateway_runner.py           # Headless gateway runner with log rotation
 │   ├── _tunnel_runner.py            # Headless IPv4 Cloudflare Tunnel supervisor
 │   ├── _job_runner.py               # Detached background command executor
+│   ├── _desktop_tile.py             # DPI/DWM-aware side-by-side workspace tiler & linked auto-fill watcher
 │   ├── cli.py                       # CLI entry point & config.toml auto-discovery
 │   └── tools/
 │       ├── workspace.py             # Workspace registry (multi-host ready)

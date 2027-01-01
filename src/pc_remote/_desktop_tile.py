@@ -24,32 +24,95 @@ from pathlib import Path
 from typing import Any
 
 # 支持的预设布局与默认分屏比例
+VALID_SLOTS: tuple[str, ...] = ("vscode", "browser", "gemini")
+
 LAYOUT_PRESETS: dict[str, dict[str, Any]] = {
     "vscode_gemini": {
-        "label": "双屏开发：左 VS Code + 右 Gemini 侧窗",
+        "label": "双屏开发：VS Code + Gemini 侧窗",
+        "label_en": "Dual Dev: VS Code + Gemini Side Window",
         "slots": ("vscode", "gemini"),
         "default_ratio": "65:35",
-        "ratios": ("65:35", "60:40", "50:50", "40:60"),
+        "ratios": ("65:35", "60:40", "50:50", "40:60", "35:65"),
+    },
+    "browser_gemini": {
+        "label": "双屏刷题：浏览器 + Gemini 侧窗",
+        "label_en": "Dual Practice: Browser + Gemini Side Window",
+        "slots": ("browser", "gemini"),
+        "default_ratio": "65:35",
+        "ratios": ("65:35", "60:40", "50:50", "40:60", "35:65"),
     },
     "browser_vscode": {
-        "label": "双屏刷题：左浏览器 + 右 VS Code",
+        "label": "双屏对照：浏览器 + VS Code",
+        "label_en": "Dual Side-by-Side: Browser + VS Code",
         "slots": ("browser", "vscode"),
         "default_ratio": "50:50",
-        "ratios": ("50:50", "45:55", "40:60", "60:40"),
+        "ratios": ("50:50", "60:40", "45:55", "40:60", "55:45"),
     },
     "triple": {
-        "label": "三列工作台：左浏览器 + 中 VS Code + 右 Gemini 侧窗",
+        "label": "三列工作台：浏览器 + VS Code + Gemini 侧窗",
+        "label_en": "Triple Workspace: Browser + VS Code + Gemini",
         "slots": ("browser", "vscode", "gemini"),
         "default_ratio": "30:40:30",
-        "ratios": ("30:40:30", "25:50:25", "33:34:33"),
+        "ratios": ("30:40:30", "25:50:25", "33:34:33", "35:35:30", "30:35:35"),
     },
 }
 
-_SLOT_LABELS = {
+_SLOT_LABELS_ZH = {
     "vscode": "VS Code",
     "gemini": "Gemini 侧窗",
     "browser": "浏览器",
 }
+
+_SLOT_LABELS_EN = {
+    "vscode": "VS Code",
+    "gemini": "Gemini Side Window",
+    "browser": "Browser",
+}
+
+# 保持向后兼容的别名
+_SLOT_LABELS = _SLOT_LABELS_ZH
+
+
+def _normalize_lang(lang: str | None) -> str:
+    val = (lang or "").strip().lower()
+    if val.startswith("en"):
+        return "en"
+    return "zh"
+
+
+def _slot_label(role: str, lang: str = "zh") -> str:
+    table = _SLOT_LABELS_EN if _normalize_lang(lang) == "en" else _SLOT_LABELS_ZH
+    return table.get(role, role)
+
+
+def parse_slots(raw: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    """解析并校验自定义窗口列顺序（2-3 列，且各槽位角色不重复）。"""
+    if raw is None:
+        raise ValueError("slots 不能为空")
+    if isinstance(raw, str):
+        items = [p.strip().lower() for p in raw.replace(";", ",").split(",") if p.strip()]
+    else:
+        items = [str(p).strip().lower() for p in raw if str(p).strip()]
+    if len(items) < 2 or len(items) > 3:
+        raise ValueError(f"槽位数量必须为 2 或 3，收到: {items!r}")
+    seen: set[str] = set()
+    for role in items:
+        if role not in VALID_SLOTS:
+            raise ValueError(f"不支持的槽位角色 {role!r}，可选: {VALID_SLOTS}")
+        if role in seen:
+            raise ValueError(f"槽位角色不能重复: {items!r}")
+        seen.add(role)
+    return tuple(items)
+
+
+def _format_layout_label(layout: str, slots: tuple[str, ...], lang: str = "zh") -> str:
+    norm = _normalize_lang(lang)
+    spec = LAYOUT_PRESETS.get(layout)
+    if spec and tuple(spec["slots"]) == tuple(slots):
+        return str(spec["label_en"] if norm == "en" else spec["label"])
+    sep = " | "
+    joined = sep.join(_slot_label(r, norm) for r in slots)
+    return f"Custom: {joined}" if norm == "en" else f"自定义顺序：{joined}"
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _BROWSER_EXES = {"chrome.exe", "msedge.exe"}
@@ -149,8 +212,10 @@ def load_switch_prefs(prefs_path: Path) -> dict[str, Any]:
         "gemini_account": "default",
         "browser_profile": "",
         "tile_layout": "vscode_gemini",
+        "tile_slots": [],
         "tile_ratio": "",
         "tile_linked": False,
+        "ui_lang": "",
     }
     try:
         if prefs_path.is_file():
@@ -1032,38 +1097,60 @@ def _resolve_browser_choice(preferred: str) -> tuple[str, Path | None]:
 def arrange_workspace(
     *,
     layout: str,
+    slots: tuple[str, ...] | list[str] | str | None = None,
     ratio: str = "",
     browser: str = "",
     account: str = "",
     browser_profile: str = "",
     launch_missing: bool = True,
     wait_timeout_sec: float = 10.0,
+    lang: str = "zh",
 ) -> dict[str, Any]:
-    """执行一次完整的桌面并排工作台排版（必要时自动拉起缺失窗口）。"""
-    if layout not in LAYOUT_PRESETS:
-        return {"ok": False, "error": f"未知布局预设: {layout}"}
+    """执行一次完整的桌面并排工作台排版（支持自定义槽位顺序，必要时自动拉起缺失窗口）。"""
+    norm_lang = _normalize_lang(lang)
+    is_en = norm_lang == "en"
 
-    spec = LAYOUT_PRESETS[layout]
-    slots: tuple[str, ...] = spec["slots"]
-    chosen_ratio = ratio.strip() or str(spec["default_ratio"])
+    resolved_slots: tuple[str, ...]
+    if slots is not None and (not isinstance(slots, (list, tuple, str)) or len(slots) > 0):
+        try:
+            resolved_slots = parse_slots(slots)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    else:
+        if layout not in LAYOUT_PRESETS:
+            msg = f"Unknown layout preset: {layout}" if is_en else f"未知布局预设: {layout}"
+            return {"ok": False, "error": msg}
+        resolved_slots = tuple(LAYOUT_PRESETS[layout]["slots"])
+
+    spec = LAYOUT_PRESETS.get(layout)
+    if spec and len(spec["slots"]) == len(resolved_slots):
+        fallback_ratio = str(spec["default_ratio"])
+    elif len(resolved_slots) == 3:
+        fallback_ratio = "30:40:30"
+    elif "gemini" in resolved_slots:
+        fallback_ratio = "65:35" if resolved_slots[1] == "gemini" else "35:65"
+    else:
+        fallback_ratio = "50:50"
+
+    chosen_ratio = ratio.strip() or fallback_ratio
     try:
-        weights = parse_ratio_weights(chosen_ratio, len(slots))
+        weights = parse_ratio_weights(chosen_ratio, len(resolved_slots))
     except ValueError:
-        chosen_ratio = str(spec["default_ratio"])
-        weights = parse_ratio_weights(chosen_ratio, len(slots))
+        chosen_ratio = fallback_ratio
+        weights = parse_ratio_weights(chosen_ratio, len(resolved_slots))
 
     browser_name, browser_exe = _resolve_browser_choice(browser)
     pref_browser_exe_name = browser_exe.name if browser_exe else ""
 
     windows = enumerate_top_windows()
-    picked = pick_windows_for_slots(windows, slots, preferred_browser_exe=pref_browser_exe_name)
+    picked = pick_windows_for_slots(windows, resolved_slots, preferred_browser_exe=pref_browser_exe_name)
 
     launched_roles: list[str] = []
     warnings: list[str] = []
     gemini_url = resolve_gemini_url(account)
 
     if launch_missing:
-        for role in slots:
+        for role in resolved_slots:
             if picked.get(role) is not None:
                 continue
             if role == "vscode":
@@ -1072,7 +1159,7 @@ def arrange_workspace(
                     _spawn_detached([str(vs_exe)])
                     launched_roles.append(role)
                 else:
-                    warnings.append("未找到本机 VS Code（Code.exe）")
+                    warnings.append("VS Code (Code.exe) not found" if is_en else "未找到本机 VS Code（Code.exe）")
             elif role == "gemini":
                 if browser_exe:
                     args = [str(browser_exe)]
@@ -1082,7 +1169,11 @@ def arrange_workspace(
                     _spawn_detached(args)
                     launched_roles.append(role)
                 else:
-                    warnings.append("未找到官方 Chrome 或 Edge，无法拉起 Gemini 侧窗")
+                    warnings.append(
+                        "Chrome or Edge not found; cannot launch Gemini side window"
+                        if is_en
+                        else "未找到官方 Chrome 或 Edge，无法拉起 Gemini 侧窗"
+                    )
             elif role == "browser":
                 if browser_exe:
                     args = [str(browser_exe)]
@@ -1092,15 +1183,19 @@ def arrange_workspace(
                     _spawn_detached(args)
                     launched_roles.append(role)
                 else:
-                    warnings.append("未找到官方 Chrome 或 Edge，无法拉起浏览器窗口")
+                    warnings.append(
+                        "Chrome or Edge not found; cannot launch browser window"
+                        if is_en
+                        else "未找到官方 Chrome 或 Edge，无法拉起浏览器窗口"
+                    )
 
         if launched_roles:
             deadline = time.monotonic() + max(1.0, float(wait_timeout_sec))
             while time.monotonic() < deadline:
                 time.sleep(0.35)
                 windows = enumerate_top_windows()
-                picked = pick_windows_for_slots(windows, slots, preferred_browser_exe=pref_browser_exe_name)
-                if all(picked.get(r) is not None for r in slots):
+                picked = pick_windows_for_slots(windows, resolved_slots, preferred_browser_exe=pref_browser_exe_name)
+                if all(picked.get(r) is not None for r in resolved_slots):
                     # 给新拉起的 Electron/Chromium 窗体一点初始化布局时间
                     time.sleep(0.35)
                     break
@@ -1118,16 +1213,16 @@ def arrange_workspace(
 
     placed: list[dict[str, Any]] = []
     missing: list[str] = []
-    for role, slot_rect in zip(slots, slot_rects):
+    for role, slot_rect in zip(resolved_slots, slot_rects):
         win = picked.get(role)
         if win is None:
-            missing.append(_SLOT_LABELS.get(role, role))
+            missing.append(_slot_label(role, norm_lang))
             continue
         applied = move_window_to_slot(win.hwnd, slot_rect)
         placed.append(
             {
                 "role": role,
-                "label": _SLOT_LABELS.get(role, role),
+                "label": _slot_label(role, norm_lang),
                 "hwnd": win.hwnd,
                 "title": win.title,
                 "exe": win.exe_name,
@@ -1141,13 +1236,14 @@ def arrange_workspace(
     return {
         "ok": ok,
         "layout": layout,
-        "layout_label": spec["label"],
+        "layout_label": _format_layout_label(layout, resolved_slots, norm_lang),
+        "slots": list(resolved_slots),
         "ratio": chosen_ratio,
         "browser": browser_name,
         "gemini_url": gemini_url,
         "work_area": [work_area.left, work_area.top, work_area.width, work_area.height],
         "slot_bounds": [slot_rects[0].left, *[sr.right for sr in slot_rects]] if slot_rects else [],
-        "launched": [_SLOT_LABELS.get(r, r) for r in launched_roles],
+        "launched": [_slot_label(r, norm_lang) for r in launched_roles],
         "placed": placed,
         "missing": missing,
         "warnings": warnings,
@@ -1155,13 +1251,15 @@ def arrange_workspace(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Windows 桌面一键并排工作台（VS Code + 浏览器 + Gemini 侧窗）")
+    parser = argparse.ArgumentParser(description="Windows side-by-side desktop workspace tiler (VS Code / Browser / Gemini)")
     parser.add_argument("--prefs", help="mcp-switch-prefs.json 路径")
     parser.add_argument("--layout", choices=list(LAYOUT_PRESETS.keys()), help="覆盖布局预设")
+    parser.add_argument("--slots", help="自定义列顺序（逗号分隔，例如 browser,gemini 或 gemini,vscode,browser）")
     parser.add_argument("--ratio", help="覆盖分屏比例，例如 65:35 或 30:40:30")
     parser.add_argument("--browser", help="偏好浏览器：chrome / edge / auto")
     parser.add_argument("--account", help="Google 账号槽位：default 或 0-9")
     parser.add_argument("--profile", help="可选浏览器 --profile-directory 名称")
+    parser.add_argument("--lang", choices=["zh", "en"], help="输出语言：zh 或 en")
     parser.add_argument("--no-launch", action="store_true", help="仅重排已打开的窗口，不自动拉起缺失程序")
     parser.add_argument("--linked", dest="linked", action="store_true", default=None, help="开启联动铺满守护")
     parser.add_argument("--no-linked", dest="linked", action="store_false", help="关闭联动铺满守护")
@@ -1179,6 +1277,9 @@ def main(argv: list[str] | None = None) -> int:
 
     prefs_path = Path(args.prefs) if args.prefs else (_REPO_ROOT / "state" / "mcp-switch-prefs.json")
     watcher_path = _watcher_state_path(prefs_path)
+    prefs = load_switch_prefs(prefs_path)
+    lang = _normalize_lang(args.lang or str(prefs.get("ui_lang") or "zh"))
+    is_en = lang == "en"
 
     if args.stop_watch:
         stopped = stop_linked_watcher(watcher_path)
@@ -1186,7 +1287,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(out, ensure_ascii=False))
         else:
-            print("已停止联动铺满守护。" if stopped else "当前没有运行中的联动铺满守护。")
+            if is_en:
+                print("Linked auto-fill watcher stopped." if stopped else "No active linked auto-fill watcher.")
+            else:
+                print("已停止联动铺满守护。" if stopped else "当前没有运行中的联动铺满守护。")
         return 0
 
     if args.watch_status:
@@ -1194,11 +1298,19 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(st, ensure_ascii=False))
         return 0
 
-    prefs = load_switch_prefs(prefs_path)
-
     layout = args.layout or str(prefs.get("tile_layout") or "vscode_gemini")
     if layout not in LAYOUT_PRESETS:
         layout = "vscode_gemini"
+
+    slots_override: tuple[str, ...] | None = None
+    if args.slots:
+        slots_override = parse_slots(args.slots)
+    elif not args.layout and prefs.get("tile_slots"):
+        try:
+            slots_override = parse_slots(prefs.get("tile_slots"))
+        except ValueError:
+            slots_override = None
+
     ratio = args.ratio if args.ratio is not None else str(prefs.get("tile_ratio") or "")
     browser = args.browser if args.browser is not None else str(prefs.get("gemini_browser") or "")
     account = args.account if args.account is not None else str(prefs.get("gemini_account") or "default")
@@ -1210,12 +1322,14 @@ def main(argv: list[str] | None = None) -> int:
 
     res = arrange_workspace(
         layout=layout,
+        slots=slots_override,
         ratio=ratio,
         browser=browser,
         account=account,
         browser_profile=profile,
         launch_missing=not args.no_launch,
         wait_timeout_sec=args.timeout,
+        lang=lang,
     )
 
     placed_items = res.get("placed") or []
@@ -1235,18 +1349,30 @@ def main(argv: list[str] | None = None) -> int:
             )
             res["linked_active"] = True
     elif linked_mode and res.get("missing"):
-        res.setdefault("warnings", []).append("有窗口未就绪，本次未启动联动铺满守护。")
+        res.setdefault("warnings", []).append(
+            "Some windows were not ready; linked auto-fill watcher was not started."
+            if is_en
+            else "有窗口未就绪，本次未启动联动铺满守护。"
+        )
 
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
         placed_desc = " / ".join(f"{p['label']}({p['slot'][2]}x{p['slot'][3]})" for p in placed_items)
-        suffix = " [联动铺满已开启]" if res.get("linked_active") else ""
-        print(f"[{res.get('layout_label')}] 比例={res.get('ratio')} -> {placed_desc}{suffix}")
-        if res.get("missing"):
-            print(f"未就绪窗口: {', '.join(res['missing'])}")
-        for w in res.get("warnings", []):
-            print(f"提示: {w}")
+        if is_en:
+            suffix = " [Linked Auto-Fill ON]" if res.get("linked_active") else ""
+            print(f"[{res.get('layout_label')}] ratio={res.get('ratio')} -> {placed_desc}{suffix}")
+            if res.get("missing"):
+                print(f"Missing windows: {', '.join(res['missing'])}")
+            for w in res.get("warnings", []):
+                print(f"Note: {w}")
+        else:
+            suffix = " [联动铺满已开启]" if res.get("linked_active") else ""
+            print(f"[{res.get('layout_label')}] 比例={res.get('ratio')} -> {placed_desc}{suffix}")
+            if res.get("missing"):
+                print(f"未就绪窗口: {', '.join(res['missing'])}")
+            for w in res.get("warnings", []):
+                print(f"提示: {w}")
     return 0 if res.get("ok") else 1
 
 

@@ -6,9 +6,13 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from pc_remote._desktop_tile import (
+    LAYOUT_PRESETS,
     Rect,
     WindowEntry,
+    _format_layout_label,
     classify_window,
     compensate_frame_rect,
     compute_linked_boundaries,
@@ -17,6 +21,7 @@ from pc_remote._desktop_tile import (
     get_work_area,
     load_switch_prefs,
     parse_ratio_weights,
+    parse_slots,
     pick_windows_for_slots,
     resolve_gemini_url,
     stop_linked_watcher,
@@ -170,3 +175,41 @@ def test_linked_watcher_state_file_stop_and_stale_cleanup(tmp_path: Path):
     assert st["active"] is True and st["layout"] == "triple"
     assert stop_linked_watcher(wp) is True
     assert get_linked_watcher_status(wp)["active"] is False
+
+
+def test_browser_gemini_preset_custom_slots_and_bilingual_labels(tmp_path: Path):
+    assert "browser_gemini" in LAYOUT_PRESETS
+    assert LAYOUT_PRESETS["browser_gemini"]["slots"] == ("browser", "gemini")
+
+    assert parse_slots("gemini,browser") == ("gemini", "browser")
+    assert parse_slots(["vscode", "browser", "gemini"]) == ("vscode", "browser", "gemini")
+
+    with pytest.raises(ValueError):
+        parse_slots("browser")
+    with pytest.raises(ValueError):
+        parse_slots("browser,browser")
+    with pytest.raises(ValueError):
+        parse_slots("browser,unknown")
+
+    # 反向双屏刷题（左 Gemini 侧窗 + 右浏览器）窗口分配应互不冲突
+    windows = [
+        WindowEntry(hwnd=11, pid=201, exe_name="chrome.exe", class_name="Chrome_WidgetWin_1", title="两数之和 - 力扣 (LeetCode) - Google Chrome"),
+        WindowEntry(hwnd=12, pid=202, exe_name="chrome.exe", class_name="Chrome_WidgetWin_1", title="Google Gemini"),
+    ]
+    picked = pick_windows_for_slots(windows, ("gemini", "browser"), preferred_browser_exe="chrome.exe")
+    assert picked["gemini"].hwnd == 12
+    assert picked["browser"].hwnd == 11
+
+    assert "Browser + Gemini" in _format_layout_label("browser_gemini", ("browser", "gemini"), "en")
+    assert _format_layout_label("browser_gemini", ("gemini", "browser"), "en") == "Custom: Gemini Side Window | Browser"
+    assert _format_layout_label("browser_gemini", ("gemini", "browser"), "zh") == "自定义顺序：Gemini 侧窗 | 浏览器"
+
+    prefs_file = tmp_path / "mcp-switch-prefs.json"
+    prefs_file.write_text(
+        json.dumps({"tile_layout": "browser_gemini", "tile_slots": ["gemini", "browser"], "ui_lang": "en"}),
+        encoding="utf-8",
+    )
+    loaded = load_switch_prefs(prefs_file)
+    assert loaded["tile_layout"] == "browser_gemini"
+    assert loaded["tile_slots"] == ["gemini", "browser"]
+    assert loaded["ui_lang"] == "en"
